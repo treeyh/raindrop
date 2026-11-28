@@ -131,6 +131,12 @@ type RainDropConfig struct {
 
 	// EndBitsValue 可选预留位的值，默认： `0`
 	EndBitsValue int `json:"endBitValue"`
+
+	// WorkerActivateTimeout 启动获取空闲 worker 时的最大等待重试时长；<= 0 表示不额外配置超时（若 ctx 带 deadline 则按 ctx 截止时间重试）
+	WorkerActivateTimeout time.Duration `json:"workerActivateTimeout"`
+
+	// WorkerActivateRetryInterval 启动无空闲 worker 时的重试轮询间隔，默认 2 秒
+	WorkerActivateRetryInterval time.Duration `json:"workerActivateRetryInterval"`
 }
 
 func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
@@ -154,6 +160,12 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 
 	if conf.ServicePort < 0 || conf.ServicePort > 65535 {
 		return errors.New("ServicePort range between 0 and 65535")
+	}
+	if conf.WorkerActivateTimeout < 0 {
+		return errors.New("WorkerActivateTimeout must not be negative")
+	}
+	if conf.WorkerActivateRetryInterval < 0 {
+		return errors.New("WorkerActivateRetryInterval must not be negative")
 	}
 
 	err := checkTimeUnitConfig(ctx, conf)

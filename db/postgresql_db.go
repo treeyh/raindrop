@@ -262,6 +262,19 @@ func (m *PostgreSqlDb) HeartbeatWorker(ctx context.Context, worker *model.Raindr
 	return &updated, nil
 }
 
+// ReleaseWorker 优雅释放worker（仅在版本号匹配时重置heartbeat_time为过期时间，保留code以便安全复用）
+func (m *PostgreSqlDb) ReleaseWorker(ctx context.Context, worker *model.RaindropWorker) error {
+	if worker == nil {
+		return nil
+	}
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = '2023-01-01 00:00:00', \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 "
+	if _, err := m.client().Exec(ctx, sqlStr, worker.Id, worker.Version); err != nil {
+		log.Error(ctx, "release worker fail: "+err.Error(), err)
+		return err
+	}
+	return nil
+}
+
 // GetWorkerById 根据id获取worker
 func (m *PostgreSqlDb) GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error) {
 	s := m.preSelectSql + " AND \"id\" = $1 "

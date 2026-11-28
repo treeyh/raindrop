@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/treeyh/raindrop/config"
 	"github.com/treeyh/raindrop/consts"
@@ -19,6 +20,9 @@ import (
 const (
 	// workerLeaseDuration 节点租约安全有效期（空闲回收阈值 4 个心跳周期扣除 1 个时钟误差周期）
 	workerLeaseDuration = time.Duration(consts.HeartbeatTimeInterval*3) * time.Second
+
+	// defaultWorkerActivateRetryInterval 启动无空闲 worker 时的默认重试间隔
+	defaultWorkerActivateRetryInterval = 2 * time.Second
 )
 
 var (
@@ -146,6 +150,57 @@ func stopBackgroundTasks() {
 	}
 }
 
+// Close 优雅关闭 worker：立即停止发号与后台心跳；在毫秒/秒粒度下等待跨过当前时间片后主动释放 DB 槽位
+func Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	workerLeaseValid.Store(false)
+	workerLeaseDeadline.Store(0)
+	stopBackgroundTasks()
+
+	w := currentWorker.Swap(nil)
+	if w == nil {
+		return nil
+	}
+
+	// 排空已进入临界区的 NewId 调用
+	newIdLock.Lock()
+	newIdLock.Unlock()
+
+	// 仅在毫秒/秒粒度下跨过当前时间片后主动释放槽位；粗粒度由自然窗口保障唯一性
+	if timeUnit == consts.TimeUnitMillisecond || timeUnit == consts.TimeUnitSecond {
+		if err := waitNextTimeSliceForRelease(ctx); err != nil {
+			return err
+		}
+		if db.Db != nil {
+			return db.Db.ReleaseWorker(ctx, w)
+		}
+	}
+	return nil
+}
+
+func waitNextTimeSliceForRelease(ctx context.Context) error {
+	closeSeq := currentTimeSeq(ctx)
+	sleepInterval := time.Millisecond
+	if timeUnit == consts.TimeUnitSecond {
+		sleepInterval = 10 * time.Millisecond
+	}
+	timer := time.NewTimer(sleepInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if currentTimeSeq(ctx) != closeSeq {
+			return nil
+		}
+		timer.Reset(sleepInterval)
+	}
+}
+
 // GetWorkerId 获得WorkerId
 func GetWorkerId(ctx context.Context) int64 {
 	if w := currentWorker.Load(); w != nil {
@@ -226,9 +281,57 @@ func initParams(ctx context.Context, conf config.RainDropConfig) {
 		conf.WorkIdLength, conf.TimeStampLength, maxIdSeq, seqShift, timeBackShift, workerIdShift, timeStampShift))
 }
 
-// activateWorker 激活worker
-func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.RaindropWorker, error) {
+func calcHeartbeatMaxTime(now time.Time, unit consts.TimeUnit) time.Time {
+	heartbeatMaxTime := now.Add(time.Duration(consts.HeartbeatTimeInterval*-4) * time.Second)
+	if unit == consts.TimeUnitMinute {
+		heartbeatMaxTime = heartbeatMaxTime.Add(-time.Minute)
+	} else if unit == consts.TimeUnitHour {
+		heartbeatMaxTime = heartbeatMaxTime.Add(-time.Hour)
+	} else if unit == consts.TimeUnitDay {
+		heartbeatMaxTime = heartbeatMaxTime.Add(-24 * time.Hour)
+	}
+	return heartbeatMaxTime
+}
 
+func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code string) (*model.RaindropWorker, error) {
+	heartbeatMaxTime := calcHeartbeatMaxTime(time.Now(), conf.TimeUnit)
+
+	if conf.PriorityEqualCodeWorkId && (conf.TimeUnit == consts.TimeUnitMillisecond || conf.TimeUnit == consts.TimeUnitSecond) {
+		w, e := db.Db.GetBeforeWorker(ctx, code)
+		if e != nil {
+			return nil, e
+		}
+		if w != nil && w.HeartbeatTime.Before(heartbeatMaxTime) {
+			w, e = db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
+			if w != nil {
+				return w, nil
+			}
+		} else if w != nil {
+			log.Warn(ctx, fmt.Sprintf("before worker %d for code %s is still within active lease window (heartbeat_time=%s), fallback to free workers",
+				w.Id, code, w.HeartbeatTime))
+		}
+	}
+
+	workers, err := db.Db.QueryFreeWorkers(ctx, heartbeatMaxTime)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return nil, err
+	}
+	if len(workers) <= 0 {
+		return nil, consts.ErrMsgWorkersNotAvailable
+	}
+
+	for _, w := range workers {
+		w2, e := db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
+		if w2 != nil {
+			return w2, e
+		}
+	}
+	return nil, consts.ErrMsgWorkersNotAvailable
+}
+
+// activateWorker 激活worker（当配置了 WorkerActivateTimeout 或 ctx 带 deadline 时，无空闲槽位按周期重试等待）
+func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.RaindropWorker, error) {
 	ip, err := utils.GetLocalIP()
 	if err != nil {
 		log.Error(ctx, "get local ip fail: "+err.Error(), err)
@@ -237,48 +340,48 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 	timeUnit = conf.TimeUnit
 	workerCode = ip + "#" + strconv.Itoa(conf.ServicePort) + "#" + strconv.Itoa(int(timeUnit)) + "#" + utils.GetFirstMacAddr()
 
-	if conf.PriorityEqualCodeWorkId && (timeUnit == consts.TimeUnitMillisecond || timeUnit == consts.TimeUnitSecond) {
-		w, e := db.Db.GetBeforeWorker(ctx, workerCode)
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	shouldRetry := false
+	if conf.WorkerActivateTimeout > 0 {
+		waitCtx, cancel = context.WithTimeout(ctx, conf.WorkerActivateTimeout)
+		defer cancel()
+		shouldRetry = true
+	} else if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		shouldRetry = true
+	}
 
-		if e != nil {
-			return nil, e
-		}
+	retryInterval := conf.WorkerActivateRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = defaultWorkerActivateRetryInterval
+	}
+
+	for {
+		w, err := activateWorkerOnce(waitCtx, conf, workerCode)
 		if w != nil {
-			w, e = db.Db.ActivateWorker(ctx, w.Id, workerCode, int(timeUnit), w.Version)
-			if w != nil {
-				return w, nil
+			return w, err
+		}
+		if !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
+			return nil, err
+		}
+		if !shouldRetry {
+			log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
+			return nil, consts.ErrMsgWorkersNotAvailable
+		}
+
+		log.Warn(ctx, fmt.Sprintf("no available worker for code %s, retrying in %s", workerCode, retryInterval))
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
+			log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
+			return nil, consts.ErrMsgWorkersNotAvailable
+		case <-timer.C:
 		}
 	}
-
-	heartbeatMaxTime := time.Now().Add(time.Duration(consts.HeartbeatTimeInterval*-4) * time.Second)
-
-	if timeUnit == consts.TimeUnitMinute {
-		heartbeatMaxTime = heartbeatMaxTime.Add(time.Duration(-1) * time.Minute)
-	} else if timeUnit == consts.TimeUnitHour {
-		heartbeatMaxTime = heartbeatMaxTime.Add(time.Duration(-1) * time.Hour)
-	} else if timeUnit == consts.TimeUnitDay {
-		heartbeatMaxTime = heartbeatMaxTime.Add(time.Duration(-24) * time.Hour)
-	}
-
-	workers, err := db.Db.QueryFreeWorkers(ctx, heartbeatMaxTime)
-
-	if err != nil {
-		log.Error(ctx, err.Error(), err)
-		return nil, err
-	}
-	if len(workers) <= 0 {
-		log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
-		return nil, consts.ErrMsgWorkersNotAvailable
-	}
-
-	for _, w := range workers {
-		w2, e := db.Db.ActivateWorker(ctx, w.Id, workerCode, int(timeUnit), w.Version)
-		if w2 != nil {
-			return w2, e
-		}
-	}
-	return nil, nil
 }
 
 func waitNextTimeSeq(ctx context.Context, lastTimeSeq int64, code string, seq int64) (int64, error) {

@@ -580,4 +580,39 @@ func TestPostgreSqlInitTableWorkersIdempotentAndConcurrentCreate(t *testing.T) {
 	}
 }
 
+func TestPostgreSqlReleaseWorker(t *testing.T) {
+	ctx := context.Background()
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+
+	var lastSQL string
+	client := &dynamicPgClient{
+		execFn: func(s string) (pgconn.CommandTag, error) {
+			lastSQL = s
+			return pgconn.NewCommandTag("UPDATE 1"), nil
+		},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	pg.InitSql("soc_raindrop_worker")
+
+	if err := pg.ReleaseWorker(ctx, nil); err != nil {
+		t.Fatalf("ReleaseWorker(nil) should return nil, got %v", err)
+	}
+	if err := pg.ReleaseWorker(ctx, &model.RaindropWorker{Id: 4, Version: 7}); err != nil {
+		t.Fatalf("ReleaseWorker failed: %v", err)
+	}
+	if !strings.Contains(lastSQL, "'2023-01-01 00:00:00'") || !strings.Contains(lastSQL, `"version" = $2`) {
+		t.Fatalf("unexpected PG release SQL: %s", lastSQL)
+	}
+
+	client.execFn = func(string) (pgconn.CommandTag, error) {
+		return pgconn.CommandTag{}, errors.New("pg release err")
+	}
+	if err := pg.ReleaseWorker(ctx, &model.RaindropWorker{Id: 4, Version: 7}); err == nil {
+		t.Fatal("expected PG ReleaseWorker error")
+	}
+}
+
+
 

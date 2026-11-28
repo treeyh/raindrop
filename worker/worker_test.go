@@ -17,12 +17,13 @@ import (
 )
 
 type stubDb struct {
-	mu           sync.Mutex
-	worker       *model.RaindropWorker
-	getBeforeFn  func(ctx context.Context, code string) (*model.RaindropWorker, error)
-	queryFreeFn  func(ctx context.Context, heartbeatTime time.Time) ([]model.RaindropWorker, error)
-	activateFn   func(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error)
-	heartbeatFn  func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error)
+	mu          sync.Mutex
+	worker      *model.RaindropWorker
+	getBeforeFn func(ctx context.Context, code string) (*model.RaindropWorker, error)
+	queryFreeFn func(ctx context.Context, heartbeatTime time.Time) ([]model.RaindropWorker, error)
+	activateFn  func(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error)
+	heartbeatFn func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error)
+	releaseFn   func(ctx context.Context, w *model.RaindropWorker) error
 }
 
 func (s *stubDb) InitSql(tableName string) {}
@@ -92,6 +93,13 @@ func (s *stubDb) HeartbeatWorker(ctx context.Context, w *model.RaindropWorker) (
 	next.UpdateTime = now
 	s.worker = &next
 	return &next, nil
+}
+
+func (s *stubDb) ReleaseWorker(ctx context.Context, w *model.RaindropWorker) error {
+	if s.releaseFn != nil {
+		return s.releaseFn(ctx, w)
+	}
+	return nil
 }
 
 func (s *stubDb) GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error) {
@@ -1126,6 +1134,294 @@ func TestNewIdAndByCodeOverflowWaitCrossingMaxTimeStamp(t *testing.T) {
 		t.Fatalf("NewIdByCode crossing maxTimeStamp after wait = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
 	}
 }
+
+func TestActivateWorkerPriorityEqualCodeRespectsLeaseWindow(t *testing.T) {
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	prevDb := db.Db
+	t.Cleanup(func() { db.Db = prevDb })
+
+	conf := newTestConfig()
+	conf.PriorityEqualCodeWorkId = true
+
+	// 场景 1：历史同 code 槽位 10 秒前刚有心跳（仍在 120s 活跃保护窗口内），严禁强抢，必须安全回退到空闲槽位 2
+	var activatedIds []int64
+	db.Db = &stubDb{
+		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
+			return &model.RaindropWorker{
+				Id:            13,
+				Code:          code,
+				HeartbeatTime: time.Now().Add(-10 * time.Second),
+				Version:       5,
+				DelFlag:       2,
+			}, nil
+		},
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return []model.RaindropWorker{
+				{Id: 2, HeartbeatTime: time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC), Version: 1, DelFlag: 2},
+			}, nil
+		},
+		activateFn: func(_ context.Context, id int64, code string, unit int, ver int64) (*model.RaindropWorker, error) {
+			activatedIds = append(activatedIds, id)
+			now := time.Now()
+			return &model.RaindropWorker{
+				Id: id, Code: code, TimeUnit: consts.TimeUnit(unit),
+				HeartbeatTime: now, UpdateTime: now, Version: ver + 1, DelFlag: 2,
+			}, nil
+		},
+	}
+
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init should fall back to free worker instead of hijacking active worker, got err: %v", err)
+	}
+	if got := GetWorkerId(ctx); got != 2 {
+		t.Fatalf("must NOT hijack active worker 13 (heartbeat 10s ago); expected fallback workerId=2, got %d (activated=%v)", got, activatedIds)
+	}
+
+	// 场景 2：历史同 code 槽位心跳已超过 120s 安全窗口（或已由 Close 主动释放至 2023-01-01），允许优先复用 13
+	activatedIds = nil
+	db.Db = &stubDb{
+		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
+			return &model.RaindropWorker{
+				Id:            13,
+				Code:          code,
+				HeartbeatTime: time.Now().Add(-time.Duration(consts.HeartbeatTimeInterval*5) * time.Second),
+				Version:       5,
+				DelFlag:       2,
+			}, nil
+		},
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return []model.RaindropWorker{
+				{Id: 2, HeartbeatTime: time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC), Version: 1, DelFlag: 2},
+			}, nil
+		},
+		activateFn: func(_ context.Context, id int64, code string, unit int, ver int64) (*model.RaindropWorker, error) {
+			activatedIds = append(activatedIds, id)
+			now := time.Now()
+			return &model.RaindropWorker{
+				Id: id, Code: code, TimeUnit: consts.TimeUnit(unit),
+				HeartbeatTime: now, UpdateTime: now, Version: ver + 1, DelFlag: 2,
+			}, nil
+		},
+	}
+
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init should reuse expired before worker 13, got err: %v", err)
+	}
+	if got := GetWorkerId(ctx); got != 13 {
+		t.Fatalf("expected expired before workerId=13 reused, got %d (activated=%v)", got, activatedIds)
+	}
+}
+
+func TestActivateWorkerRetryOnNoAvailableWorkers(t *testing.T) {
+	prevDb := db.Db
+	t.Cleanup(func() { db.Db = prevDb })
+	baseCtx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+
+	// 1. 配置 WorkerActivateTimeout + 短重试间隔：前 2 次无槽位，第 3 次成功抢到 worker 9
+	var calls atomic.Int32
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			if calls.Add(1) < 3 {
+				return nil, nil
+			}
+			return []model.RaindropWorker{{Id: 9, Version: 1, DelFlag: 2}}, nil
+		},
+	}
+	conf := newTestConfig()
+	conf.WorkerActivateTimeout = 200 * time.Millisecond
+	conf.WorkerActivateRetryInterval = 5 * time.Millisecond
+	if err := Init(baseCtx, conf); err != nil {
+		t.Fatalf("expected Init to succeed on 3rd retry, got %v", err)
+	}
+	if got := GetWorkerId(baseCtx); got != 9 || calls.Load() != 3 {
+		t.Fatalf("expected workerId=9 after 3 attempts, got id=%d calls=%d", got, calls.Load())
+	}
+
+	// 2. WorkerActivateTimeout 超时仍无槽位，返回 ErrMsgWorkersNotAvailable
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return nil, nil
+		},
+	}
+	conf.WorkerActivateTimeout = 20 * time.Millisecond
+	conf.WorkerActivateRetryInterval = 5 * time.Millisecond
+	if err := Init(baseCtx, conf); !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
+		t.Fatalf("expected ErrMsgWorkersNotAvailable after WorkerActivateTimeout, got %v", err)
+	}
+
+	// 3. 未配 WorkerActivateTimeout，但调用方传入带 deadline 的 ctx：支持重试并在 ctx 超时时返回 context.DeadlineExceeded
+	confNoTimeout := newTestConfig()
+	confNoTimeout.WorkerActivateRetryInterval = 5 * time.Millisecond
+	timeoutCtx, cancel := context.WithTimeout(baseCtx, 20*time.Millisecond)
+	defer cancel()
+	if err := Init(timeoutCtx, confNoTimeout); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded when caller ctx expires, got %v", err)
+	}
+
+	// 4. 遇到真实 DB 错误不重试，立即透传错误
+	dbErr := errors.New("db connection refused")
+	var errCalls atomic.Int32
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			errCalls.Add(1)
+			return nil, dbErr
+		},
+	}
+	conf.WorkerActivateTimeout = 200 * time.Millisecond
+	if err := Init(baseCtx, conf); !errors.Is(err, dbErr) || errCalls.Load() != 1 {
+		t.Fatalf("expected immediate dbErr on 1st attempt, got err=%v calls=%d", err, errCalls.Load())
+	}
+}
+
+func TestWorkerCloseGracefulReleaseAndReuse(t *testing.T) {
+	prevDb := db.Db
+	t.Cleanup(func() { db.Db = prevDb })
+
+	// 1. 毫秒模式：Init（带后台心跳）-> Close 停发号、停心跳、跨毫秒后调用 ReleaseWorker，且二次 Close 幂等
+	var releasedWorkers []*model.RaindropWorker
+	var mu sync.Mutex
+	stored := &model.RaindropWorker{
+		Id:            11,
+		HeartbeatTime: time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
+		Version:       1,
+		DelFlag:       2,
+	}
+	sdb := &stubDb{
+		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stored.Code == code {
+				cp := *stored
+				return &cp, nil
+			}
+			return nil, nil
+		},
+		queryFreeFn: func(_ context.Context, hb time.Time) ([]model.RaindropWorker, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stored.HeartbeatTime.Before(hb) {
+				return []model.RaindropWorker{*stored}, nil
+			}
+			return nil, nil
+		},
+		activateFn: func(_ context.Context, id int64, code string, unit int, ver int64) (*model.RaindropWorker, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			now := time.Now()
+			stored = &model.RaindropWorker{
+				Id: id, Code: code, TimeUnit: consts.TimeUnit(unit),
+				HeartbeatTime: now, CreateTime: now, UpdateTime: now,
+				Version: ver + 1, DelFlag: 2,
+			}
+			cp := *stored
+			return &cp, nil
+		},
+		releaseFn: func(_ context.Context, w *model.RaindropWorker) error {
+			mu.Lock()
+			defer mu.Unlock()
+			cp := *w
+			releasedWorkers = append(releasedWorkers, &cp)
+			stored.Version++
+			stored.HeartbeatTime = time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+			return nil
+		},
+	}
+	db.Db = sdb
+
+	msConf := newTestConfig()
+	msConf.TimeUnit = consts.TimeUnitMillisecond
+	msConf.TimeStampLength = 44
+	msConf.PriorityEqualCodeWorkId = true
+
+	if err := Init(context.Background(), msConf); err != nil {
+		t.Fatalf("ms Init failed: %v", err)
+	}
+	if _, err := NewId(context.Background()); err != nil {
+		t.Fatalf("NewId before Close failed: %v", err)
+	}
+
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("ms Close failed: %v", err)
+	}
+	// Close 后立即停止发号
+	if _, err := NewId(context.Background()); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost after Close, got %v", err)
+	}
+	if _, err := NewIdByCode(context.Background(), "order"); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost for NewIdByCode after Close, got %v", err)
+	}
+	// 幂等重复 Close（含 nil ctx）不得再次调 ReleaseWorker
+	if err := Close(nil); err != nil {
+		t.Fatalf("second Close(nil) should be idempotent, got %v", err)
+	}
+	if len(releasedWorkers) != 1 || releasedWorkers[0].Id != 11 || releasedWorkers[0].Version != 2 {
+		t.Fatalf("expected single ReleaseWorker(id=11, ver=2), got %+v", releasedWorkers)
+	}
+
+	// 优雅释放后立刻重新 Init（PriorityEqualCodeWorkId=true），应零冷却安全复用原 workerId=11
+	if err := Init(context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat), msConf); err != nil {
+		t.Fatalf("re-Init immediately after Close failed: %v", err)
+	}
+	if got := GetWorkerId(context.Background()); got != 11 {
+		t.Fatalf("expected immediate safe reuse of workerId=11 after graceful Close, got %d", got)
+	}
+	// 释放槽位以便后续子场景继续使用同一个 stubDb
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("cleanup Close failed: %v", err)
+	}
+
+	// 2. 秒级粒度：用可控时钟验证跨秒释放，以及 ctx 取消时不提前释放
+	var fakeNowMilli atomic.Int64
+	baseMilli := time.Date(2026, 6, 1, 0, 0, 10, 0, time.UTC).UnixMilli()
+	fakeNowMilli.Store(baseMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	secConf := newTestConfig()
+	releasedWorkers = nil
+	initTestWorker(t, secConf, sdb)
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		fakeNowMilli.Add(1000)
+	}()
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("sec Close failed: %v", err)
+	}
+	if len(releasedWorkers) != 1 {
+		t.Fatalf("expected sec Close to release worker after crossing second boundary, got %d", len(releasedWorkers))
+	}
+
+	// ctx 提前取消时不得提前释放槽位
+	releasedWorkers = nil
+	initTestWorker(t, secConf, sdb)
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	if err := Close(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded when Close ctx expires before crossing slice, got %v", err)
+	}
+	if len(releasedWorkers) != 0 {
+		t.Fatalf("must NOT release worker when Close canceled before crossing time slice, got %d", len(releasedWorkers))
+	}
+
+	// 3. 分钟等粗粒度：Close 停止发号但不提前释放 DB 槽位（防止同分钟内撞号）
+	mu.Lock()
+	stored.HeartbeatTime = time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	mu.Unlock()
+	minConf := newTestConfig()
+	minConf.TimeUnit = consts.TimeUnitMinute
+	minConf.TimeStampLength = 26
+	releasedWorkers = nil
+	initTestWorker(t, minConf, sdb)
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("minute Close failed: %v", err)
+	}
+	if len(releasedWorkers) != 0 {
+		t.Fatalf("coarse timeUnit Close must not prematurely release worker, got %d", len(releasedWorkers))
+	}
+}
+
+
 
 
 

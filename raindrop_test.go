@@ -22,6 +22,7 @@ type stubRaindropDb struct {
 	initTableErr  error
 	queryFreeList []model.RaindropWorker
 	useFreeList   bool
+	releaseFn     func(context.Context, *model.RaindropWorker) error
 }
 
 func (s *stubRaindropDb) InitSql(string) {}
@@ -73,6 +74,12 @@ func (s *stubRaindropDb) HeartbeatWorker(_ context.Context, w *model.RaindropWor
 	cp := *w
 	cp.Version++
 	return &cp, nil
+}
+func (s *stubRaindropDb) ReleaseWorker(ctx context.Context, w *model.RaindropWorker) error {
+	if s.releaseFn != nil {
+		return s.releaseFn(ctx, w)
+	}
+	return nil
 }
 func (s *stubRaindropDb) GetWorkerById(context.Context, int64) (*model.RaindropWorker, error) {
 	cp := *s.worker
@@ -287,5 +294,38 @@ func TestInitFatalOnBadConfigOrDbFailure(t *testing.T) {
 		t.Fatal("expected Init to panic via Fatal on DB connection failure")
 	}
 }
+
+func TestRaindropClose(t *testing.T) {
+	prevDb := db.Db
+	released := false
+	sdb := &stubRaindropDb{
+		worker: &model.RaindropWorker{Id: 6, Version: 1, DelFlag: 2},
+	}
+	sdb.releaseFn = func(context.Context, *model.RaindropWorker) error {
+		released = true
+		return nil
+	}
+	db.Db = sdb
+	t.Cleanup(func() { db.Db = prevDb })
+
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	conf := baseRaindropConf()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 44
+	initLogger(ctx, &conf)
+	if err := initRaindrop(ctx, conf); err != nil {
+		t.Fatalf("initRaindrop failed: %v", err)
+	}
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("raindrop.Close failed: %v", err)
+	}
+	if !released {
+		t.Fatal("expected raindrop.Close to invoke db.ReleaseWorker")
+	}
+	if _, err := NewId(); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost after raindrop.Close, got %v", err)
+	}
+}
+
 
 

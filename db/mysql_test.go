@@ -394,3 +394,48 @@ func TestMySqlInitTableWorkersIdempotentAndEmptyTableRecovery(t *testing.T) {
 	}
 }
 
+func TestMySqlReleaseWorkerAndDbClose(t *testing.T) {
+	ctx := context.Background()
+	var lastSQL string
+	b := &fakeSQLBehavior{
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			lastSQL = q
+			return fakeSQLResult{rows: 1}, nil
+		},
+	}
+	m := setupFakeMySqlDb(t, b)
+
+	// nil worker 幂等返回 nil
+	if err := m.ReleaseWorker(ctx, nil); err != nil {
+		t.Fatalf("ReleaseWorker(nil) should return nil, got %v", err)
+	}
+
+	// 正常释放：校验带乐观锁 version 且重置 heartbeat_time
+	if err := m.ReleaseWorker(ctx, &model.RaindropWorker{Id: 3, Version: 9}); err != nil {
+		t.Fatalf("ReleaseWorker failed: %v", err)
+	}
+	if !strings.Contains(lastSQL, "'2023-01-01 00:00:00'") || !strings.Contains(lastSQL, "`version` = ?") {
+		t.Fatalf("unexpected MySQL release SQL: %s", lastSQL)
+	}
+
+	// Exec 失败透传错误
+	b.execFn = func(string, []driver.NamedValue) (driver.Result, error) {
+		return nil, errors.New("release exec fail")
+	}
+	if err := m.ReleaseWorker(ctx, &model.RaindropWorker{Id: 3, Version: 9}); err == nil {
+		t.Fatal("expected ReleaseWorker exec error")
+	}
+
+	// db.Close 幂等关闭连接池
+	if err := Close(); err != nil {
+		t.Fatalf("db.Close failed: %v", err)
+	}
+	if _mysqlDb != nil {
+		t.Fatal("expected _mysqlDb nil after Close")
+	}
+	if err := Close(); err != nil {
+		t.Fatalf("second db.Close should be idempotent, got %v", err)
+	}
+}
+
+

@@ -53,6 +53,9 @@ type IDb interface {
 	// HeartbeatWorker 心跳
 	HeartbeatWorker(ctx context.Context, worker *model.RaindropWorker) (*model.RaindropWorker, error)
 
+	// ReleaseWorker 优雅释放worker槽位
+	ReleaseWorker(ctx context.Context, worker *model.RaindropWorker) error
+
 	// GetWorkerById 根据id获取worker
 	GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error)
 }
@@ -131,4 +134,18 @@ func normalizePostgresURL(raw string) string {
 
 func InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
 	return Db.InitTableWorkers(ctx, beginId, endId)
+}
+
+// Close 关闭数据库连接池（幂等）
+func Close() error {
+	var err error
+	if _mysqlDb != nil {
+		err = _mysqlDb.Close()
+		_mysqlDb = nil
+	}
+	if _pgDbPool != nil {
+		_pgDbPool.Close()
+		_pgDbPool = nil
+	}
+	return err
 }

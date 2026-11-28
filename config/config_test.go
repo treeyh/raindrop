@@ -311,4 +311,28 @@ func TestCheckConfigStartTimeStampBoundaries(t *testing.T) {
 	}
 }
 
+func TestCheckConfigWorkerActivateRetryFields(t *testing.T) {
+	ctx := context.Background()
+
+	conf := baseValidConfig()
+	conf.WorkerActivateTimeout = -time.Second
+	if err := CheckConfig(ctx, &conf); err == nil {
+		t.Fatal("expected error for negative WorkerActivateTimeout")
+	}
+
+	conf = baseValidConfig()
+	conf.WorkerActivateRetryInterval = -time.Millisecond
+	if err := CheckConfig(ctx, &conf); err == nil {
+		t.Fatal("expected error for negative WorkerActivateRetryInterval")
+	}
+
+	conf = baseValidConfig()
+	conf.WorkerActivateTimeout = 30 * time.Second
+	conf.WorkerActivateRetryInterval = 2 * time.Second
+	if err := CheckConfig(ctx, &conf); err != nil {
+		t.Fatalf("expected valid activate retry config to pass, got %v", err)
+	}
+}
+
+
 

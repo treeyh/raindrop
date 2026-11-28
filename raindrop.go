@@ -64,6 +64,16 @@ func NewIdContextByCode(ctx context.Context, code string) (int64, error) {
 	return worker.NewIdByCode(ctx, code)
 }
 
+// Close 优雅关闭雨滴发号器：停止发号与心跳、主动释放 worker 槽位并关闭数据库连接池
+func Close(ctx context.Context) error {
+	workerErr := worker.Close(ctx)
+	dbErr := db.Close()
+	if workerErr != nil {
+		return workerErr
+	}
+	return dbErr
+}
+
 // initLogger 初始化日志
 func initLogger(ctx context.Context, conf *config.RainDropConfig) {
 	if conf.Logger != nil {
