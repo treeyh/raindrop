@@ -134,14 +134,23 @@ type RainDropConfig struct {
 }
 
 func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
-	idMode := strings.ToLower(conf.IdMode)
-	if idMode != consts.IdModeSnowflake && idMode != consts.IdModeNumberSection {
-		conf.IdMode = consts.IdModeSnowflake
+	idMode := strings.ToLower(strings.TrimSpace(conf.IdMode))
+	if idMode == "" {
+		idMode = consts.IdModeSnowflake
 	}
+	if idMode != consts.IdModeSnowflake {
+		return errors.New("unsupported IdMode: " + conf.IdMode + " (only snowflake is currently supported)")
+	}
+	conf.IdMode = idMode
 
-	if conf.DbConfig.DbType == "" {
-		conf.DbConfig.DbType = consts.DbTypeMySql
+	dbType := strings.ToLower(strings.TrimSpace(conf.DbConfig.DbType))
+	if dbType == "" {
+		dbType = consts.DbTypeMySql
 	}
+	if dbType != consts.DbTypeMySql && dbType != consts.DbTypePostgreSQL {
+		return errors.New("unsupported DbType: " + conf.DbConfig.DbType)
+	}
+	conf.DbConfig.DbType = dbType
 
 	if conf.ServicePort < 0 || conf.ServicePort > 65535 {
 		return errors.New("ServicePort range between 0 and 65535")
@@ -169,7 +178,7 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 		return errors.New("EndBitsLength needs to be between 0 and 5")
 	} else if conf.EndBitsLength > 0 {
 		maxEndBitsValue := (1 << conf.EndBitsLength) - 1
-		if conf.EndBitsValue > maxEndBitsValue || conf.EndBitsLength < 0 {
+		if conf.EndBitsValue < 0 || conf.EndBitsValue > maxEndBitsValue {
 			return errors.New("EndBitsValue The value range is not in the EndBitsLength range")
 		}
 	} else {
@@ -206,6 +215,8 @@ func checkTimeUnitConfig(ctx context.Context, conf *RainDropConfig) error {
 		if conf.TimeStampLength < 15 || conf.TimeStampLength > 40 {
 			return errors.New("When TimeUnit is day, TimeLength must be between 15 and 40")
 		}
+	default:
+		return errors.New("TimeUnit must be between 1 and 5")
 	}
 	return nil
 }

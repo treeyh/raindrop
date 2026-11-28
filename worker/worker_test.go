@@ -1,0 +1,997 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/treeyh/raindrop/config"
+	"github.com/treeyh/raindrop/consts"
+	"github.com/treeyh/raindrop/db"
+	"github.com/treeyh/raindrop/logger"
+	"github.com/treeyh/raindrop/model"
+)
+
+type stubDb struct {
+	mu           sync.Mutex
+	worker       *model.RaindropWorker
+	getBeforeFn  func(ctx context.Context, code string) (*model.RaindropWorker, error)
+	queryFreeFn  func(ctx context.Context, heartbeatTime time.Time) ([]model.RaindropWorker, error)
+	activateFn   func(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error)
+	heartbeatFn  func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error)
+}
+
+func (s *stubDb) InitSql(tableName string) {}
+
+func (s *stubDb) GetNowTime(ctx context.Context) (time.Time, error) {
+	return time.Now(), nil
+}
+
+func (s *stubDb) ExistTable(ctx context.Context) (bool, error) {
+	return true, nil
+}
+
+func (s *stubDb) InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
+	return nil
+}
+
+func (s *stubDb) GetBeforeWorker(ctx context.Context, code string) (*model.RaindropWorker, error) {
+	if s.getBeforeFn != nil {
+		return s.getBeforeFn(ctx, code)
+	}
+	return nil, nil
+}
+
+func (s *stubDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.Time) ([]model.RaindropWorker, error) {
+	if s.queryFreeFn != nil {
+		return s.queryFreeFn(ctx, heartbeatTime)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.worker == nil {
+		return nil, nil
+	}
+	return []model.RaindropWorker{*s.worker}, nil
+}
+
+func (s *stubDb) ActivateWorker(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error) {
+	if s.activateFn != nil {
+		return s.activateFn(ctx, id, code, timeUnit, version)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	w := &model.RaindropWorker{
+		Id:            id,
+		Code:          code,
+		TimeUnit:      consts.TimeUnit(timeUnit),
+		HeartbeatTime: now,
+		CreateTime:    now,
+		UpdateTime:    now,
+		Version:       version + 1,
+		DelFlag:       2,
+	}
+	s.worker = w
+	return w, nil
+}
+
+func (s *stubDb) HeartbeatWorker(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+	if s.heartbeatFn != nil {
+		return s.heartbeatFn(ctx, w)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	next := *w
+	next.Version++
+	next.HeartbeatTime = now
+	next.UpdateTime = now
+	s.worker = &next
+	return &next, nil
+}
+
+func (s *stubDb) GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.worker == nil {
+		return nil, nil
+	}
+	cp := *s.worker
+	return &cp, nil
+}
+
+type discardWriter struct{}
+
+func (discardWriter) Printf(context.Context, string, ...interface{}) {}
+
+func newTestConfig() config.RainDropConfig {
+	return config.RainDropConfig{
+		IdMode:           consts.IdModeSnowflake,
+		Logger:           logger.New(discardWriter{}, logger.Error, false),
+		ServicePort:      8080,
+		TimeUnit:         consts.TimeUnitSecond,
+		StartTimeStamp:   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
+		TimeStampLength:  31,
+		WorkIdLength:     4,
+		ServiceMinWorkId: 1,
+		ServiceMaxWorkId: 15,
+		TimeBackBitValue: 0,
+		EndBitsLength:    1,
+		EndBitsValue:     0,
+	}
+}
+
+func initTestWorker(t *testing.T, conf config.RainDropConfig, sdb db.IDb) context.Context {
+	t.Helper()
+	prevDb := db.Db
+	db.Db = sdb
+	t.Cleanup(func() {
+		db.Db = prevDb
+	})
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("worker.Init failed: %v", err)
+	}
+	return ctx
+}
+
+func TestNewIdByCodeConcurrent(t *testing.T) {
+	conf := newTestConfig()
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 3, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	codes := []string{"order", "account", "payment", "inventory"}
+	const goroutinesPerCode = 8
+	const idsPerGoroutine = 500
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seenByCode := make(map[string]map[int64]struct{}, len(codes))
+	for _, c := range codes {
+		seenByCode[c] = make(map[int64]struct{}, goroutinesPerCode*idsPerGoroutine)
+	}
+
+	errCh := make(chan error, len(codes)*goroutinesPerCode)
+
+	for _, c := range codes {
+		code := c
+		for g := 0; g < goroutinesPerCode; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				local := make([]int64, 0, idsPerGoroutine)
+				for i := 0; i < idsPerGoroutine; i++ {
+					id, err := NewIdByCode(ctx, code)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					local = append(local, id)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				seen := seenByCode[code]
+				for _, id := range local {
+					if _, dup := seen[id]; dup {
+						t.Errorf("duplicate id %d generated for code %q", id, code)
+						return
+					}
+					seen[id] = struct{}{}
+				}
+			}()
+		}
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("NewIdByCode returned error: %v", err)
+	}
+
+	for _, c := range codes {
+		want := goroutinesPerCode * idsPerGoroutine
+		if got := len(seenByCode[c]); got != want {
+			t.Fatalf("code %q unique id count = %d, want %d", c, got, want)
+		}
+	}
+}
+
+func TestNewIdByCodeClockBackwardIsolation(t *testing.T) {
+	conf := newTestConfig()
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 5, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	// seqLength = 63 - 31 - 4 - 1 - 1 = 26; seqShift = 1; timeBackShift = 27
+	const expectedTimeBackShift = 27
+	extractTimeBackBit := func(id int64) int64 {
+		return (id >> expectedTimeBackShift) & 1
+	}
+
+	var fakeNowMilli atomic.Int64
+	baseMilli := time.Date(2026, 6, 1, 0, 0, 10, 0, time.UTC).UnixMilli()
+	fakeNowMilli.Store(baseMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	// 先分别在正常时间下生成初始 ID
+	globalId1, err := NewId(ctx)
+	if err != nil {
+		t.Fatalf("NewId failed: %v", err)
+	}
+	codeA1, err := NewIdByCode(ctx, "code_a")
+	if err != nil {
+		t.Fatalf("NewIdByCode(code_a) failed: %v", err)
+	}
+	codeB1, err := NewIdByCode(ctx, "code_b")
+	if err != nil {
+		t.Fatalf("NewIdByCode(code_b) failed: %v", err)
+	}
+
+	if extractTimeBackBit(globalId1) != 0 || extractTimeBackBit(codeA1) != 0 || extractTimeBackBit(codeB1) != 0 {
+		t.Fatalf("expected initial timeBackBit 0, got global=%d a=%d b=%d",
+			extractTimeBackBit(globalId1), extractTimeBackBit(codeA1), extractTimeBackBit(codeB1))
+	}
+
+	// 模拟时钟回拨 1 秒，仅调用 code_a
+	fakeNowMilli.Store(baseMilli - 1000)
+	codeA2, err := NewIdByCode(ctx, "code_a")
+	if err != nil {
+		t.Fatalf("NewIdByCode(code_a) on backward failed: %v", err)
+	}
+	if got := extractTimeBackBit(codeA2); got != 1 {
+		t.Fatalf("expected code_a timeBackBit flipped to 1 on backward, got %d", got)
+	}
+
+	// 恢复时钟前进，验证全局 NewId、已有 code_b 以及新 code_c 均未受 code_a 回拨污染
+	fakeNowMilli.Store(baseMilli + 1000)
+
+	globalId2, err := NewId(ctx)
+	if err != nil {
+		t.Fatalf("NewId after code_a backward failed: %v", err)
+	}
+	if got := extractTimeBackBit(globalId2); got != 0 {
+		t.Fatalf("global NewId timeBackBit polluted by code_a backward: got %d, want 0", got)
+	}
+
+	codeB2, err := NewIdByCode(ctx, "code_b")
+	if err != nil {
+		t.Fatalf("NewIdByCode(code_b) failed: %v", err)
+	}
+	if got := extractTimeBackBit(codeB2); got != 0 {
+		t.Fatalf("code_b timeBackBit polluted by code_a backward: got %d, want 0", got)
+	}
+
+	codeC1, err := NewIdByCode(ctx, "code_c")
+	if err != nil {
+		t.Fatalf("NewIdByCode(code_c) failed: %v", err)
+	}
+	if got := extractTimeBackBit(codeC1); got != 0 {
+		t.Fatalf("new code_c timeBackBit polluted by code_a backward: got %d, want 0", got)
+	}
+}
+
+func TestWorkerInitWithNilLogger(t *testing.T) {
+	conf := newTestConfig()
+	conf.Logger = nil
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 2, Version: 1, DelFlag: 2}}
+
+	ctx := initTestWorker(t, conf, sdb)
+	id, err := NewId(ctx)
+	if err != nil {
+		t.Fatalf("NewId with default logger failed: %v", err)
+	}
+	if id <= 0 {
+		t.Fatalf("expected positive id, got %d", id)
+	}
+}
+
+func TestHeartbeatLeaseLostStopsIdGeneration(t *testing.T) {
+	conf := newTestConfig()
+	var hbCalls atomic.Int32
+	sdb := &stubDb{
+		worker: &model.RaindropWorker{Id: 6, Version: 1, DelFlag: 2},
+		heartbeatFn: func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+			hbCalls.Add(1)
+			return nil, consts.ErrMsgWorkerLeaseLost
+		},
+	}
+	ctx := initTestWorker(t, conf, sdb)
+
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId before lease loss should succeed: %v", err)
+	}
+	if _, err := NewIdByCode(ctx, "order"); err != nil {
+		t.Fatalf("NewIdByCode before lease loss should succeed: %v", err)
+	}
+
+	err := heartbeat(ctx)
+	if !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected heartbeat to return ErrMsgWorkerLeaseLost, got %v", err)
+	}
+
+	if _, err := NewId(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewId after lease loss must fail with ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if _, err := NewIdByCode(ctx, "order"); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewIdByCode after lease loss must fail with ErrMsgWorkerLeaseLost, got %v", err)
+	}
+
+	// 租约失效后再次心跳不应继续向 DB 发起无效更新
+	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("subsequent heartbeat after lease loss should return ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if got := hbCalls.Load(); got != 1 {
+		t.Fatalf("expected DB HeartbeatWorker called once before stopping, got %d", got)
+	}
+
+	// 重新 Init 激活新租约后应恢复发号
+	sdb.heartbeatFn = nil
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("re-Init failed: %v", err)
+	}
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId after re-Init should succeed: %v", err)
+	}
+	if _, err := NewIdByCode(ctx, "order"); err != nil {
+		t.Fatalf("NewIdByCode after re-Init should succeed: %v", err)
+	}
+}
+
+func TestHeartbeatTransientErrorKeepsWorkerAndAllowsRecovery(t *testing.T) {
+	conf := newTestConfig()
+	transientErr := errors.New("temporary network glitch")
+	var attempt atomic.Int32
+	var seenVersions []int64
+	var mu sync.Mutex
+
+	sdb := &stubDb{
+		worker: &model.RaindropWorker{Id: 7, Version: 1, DelFlag: 2},
+	}
+	sdb.heartbeatFn = func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+		mu.Lock()
+		seenVersions = append(seenVersions, w.Version)
+		mu.Unlock()
+
+		if attempt.Add(1) == 1 {
+			return nil, transientErr
+		}
+		now := time.Now()
+		next := *w
+		next.Version++
+		next.HeartbeatTime = now
+		next.UpdateTime = now
+		return &next, nil
+	}
+
+	ctx := initTestWorker(t, conf, sdb)
+	// ActivateWorker 后初始 version 为 2
+
+	if err := heartbeat(ctx); !errors.Is(err, transientErr) {
+		t.Fatalf("expected first heartbeat to return transient error, got %v", err)
+	}
+
+	// 瞬时失败在宽限期内仍允许发号，且不得把 worker 置空
+	if GetWorkerId(ctx) != 7 {
+		t.Fatalf("expected worker id 7 preserved after transient heartbeat error, got %d", GetWorkerId(ctx))
+	}
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId should still succeed within lease window after single transient error: %v", err)
+	}
+
+	// 第二次心跳恢复时应仍携带 version=2，并成功推进到 3
+	if err := heartbeat(ctx); err != nil {
+		t.Fatalf("expected second heartbeat to recover, got %v", err)
+	}
+	if err := heartbeat(ctx); err != nil {
+		t.Fatalf("expected third heartbeat to succeed, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenVersions) != 3 || seenVersions[0] != 2 || seenVersions[1] != 2 || seenVersions[2] != 3 {
+		t.Fatalf("unexpected heartbeat versions sequence: %v, want [2 2 3]", seenVersions)
+	}
+}
+
+func TestHeartbeatAndGetWorkerIdConcurrent(t *testing.T) {
+	conf := newTestConfig()
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 8, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			_ = heartbeat(ctx)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if id := GetWorkerId(ctx); id != 8 {
+				t.Errorf("unexpected worker id: %d", id)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			if _, err := NewId(ctx); err != nil {
+				t.Errorf("NewId failed: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestHeartbeatLeaseExpiredStopsIdGeneration(t *testing.T) {
+	conf := newTestConfig()
+	var hbCalls atomic.Int32
+	sdb := &stubDb{
+		worker: &model.RaindropWorker{Id: 9, Version: 1, DelFlag: 2},
+		heartbeatFn: func(ctx context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+			hbCalls.Add(1)
+			now := time.Now()
+			next := *w
+			next.Version++
+			next.HeartbeatTime = now
+			next.UpdateTime = now
+			return &next, nil
+		},
+	}
+	ctx := initTestWorker(t, conf, sdb)
+
+	// 模拟租约已超过安全截止时间（如长时间 GC STW 或持续 DB 断连）
+	workerLeaseDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+
+	if _, err := NewId(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewId on expired lease must return ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if _, err := NewIdByCode(ctx, "order"); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewIdByCode on expired lease must return ErrMsgWorkerLeaseLost, got %v", err)
+	}
+
+	// 租约过期失效后，即便 DB 恢复，heartbeat 也不得复活已作废的旧租约
+	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("heartbeat on expired lease must return ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if got := hbCalls.Load(); got != 0 {
+		t.Fatalf("expired lease should not call DB HeartbeatWorker, got %d calls", got)
+	}
+}
+
+func TestInitPropagatesGetBeforeWorkerError(t *testing.T) {
+	wantErr := errors.New("db query before worker failed")
+	conf := newTestConfig()
+	conf.PriorityEqualCodeWorkId = true
+
+	prevDb := db.Db
+	db.Db = &stubDb{
+		worker: &model.RaindropWorker{Id: 1, Version: 1, DelFlag: 2},
+		getBeforeFn: func(ctx context.Context, code string) (*model.RaindropWorker, error) {
+			return nil, wantErr
+		},
+	}
+	t.Cleanup(func() {
+		db.Db = prevDb
+	})
+
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	err := Init(ctx, conf)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected Init to propagate GetBeforeWorker error %v, got %v", wantErr, err)
+	}
+}
+
+func TestTicketStopsOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var ticks atomic.Int32
+	ticked := make(chan struct{}, 1)
+	ticket := NewTicket(5*time.Millisecond, func(ctx context.Context) error {
+		if ticks.Add(1) == 1 {
+			select {
+			case ticked <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticket.Start(ctx)
+	}()
+
+	select {
+	case <-ticked:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ticket did not fire in time")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ticket.Start did not exit after context cancellation")
+	}
+}
+
+func TestInitCancelAndReinitNoGoroutineLeak(t *testing.T) {
+	conf := newTestConfig()
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 10, Version: 1, DelFlag: 2}}
+	prevDb := db.Db
+	db.Db = sdb
+	t.Cleanup(func() {
+		db.Db = prevDb
+	})
+
+	runtime.GC()
+	base := runtime.NumGoroutine()
+
+	var lastCancel context.CancelFunc
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		lastCancel = cancel
+		if err := Init(ctx, conf); err != nil {
+			t.Fatalf("Init #%d failed: %v", i, err)
+		}
+	}
+	lastCancel()
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= base+1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("goroutines leaked after repeated Init and cancel: base=%d, now=%d", base, runtime.NumGoroutine())
+}
+
+func TestNewIdMillisecondOverflowWithoutTickerDoesNotHang(t *testing.T) {
+	// seqLength = 63 - 51 - 10 - 1 - 0 = 1 => maxIdSeq = 1 (每毫秒最多 2 个 ID)
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 51
+	conf.WorkIdLength = 10
+	conf.ServiceMinWorkId = 1
+	conf.ServiceMaxWorkId = 1023
+	conf.EndBitsLength = 0
+	conf.EndBitsValue = 0
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 11, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	type result struct {
+		ids []int64
+		err error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		ids := make([]int64, 0, 10)
+		for i := 0; i < 10; i++ {
+			id, err := NewId(ctx)
+			if err != nil {
+				resCh <- result{err: err}
+				return
+			}
+			ids = append(ids, id)
+		}
+		resCh <- result{ids: ids}
+	}()
+
+	select {
+	case r := <-resCh:
+		if r.err != nil {
+			t.Fatalf("NewId failed: %v", r.err)
+		}
+		seen := make(map[int64]struct{}, len(r.ids))
+		for _, id := range r.ids {
+			if _, dup := seen[id]; dup {
+				t.Fatalf("duplicate id generated across millisecond rollover: %d", id)
+			}
+			seen[id] = struct{}{}
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("NewId hung on millisecond sequence overflow without background ticker")
+	}
+}
+
+func TestNewIdOverflowHandlesClockBackwardAndContextCancel(t *testing.T) {
+	// seqLength = 1 => maxIdSeq = 1，每毫秒最多 2 个 ID
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 51
+	conf.WorkIdLength = 10
+	conf.ServiceMinWorkId = 1
+	conf.ServiceMaxWorkId = 1023
+	conf.EndBitsLength = 0
+	conf.EndBitsValue = 0
+
+	var fakeNowMilli atomic.Int64
+	baseMilli := time.Date(2026, 6, 1, 0, 0, 10, 0, time.UTC).UnixMilli()
+	fakeNowMilli.Store(baseMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 12, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	// 填满同一毫秒内的 2 个序列号（seq = 0, 1）
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId #1 failed: %v", err)
+	}
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId #2 failed: %v", err)
+	}
+
+	// 场景 1：时间片停滞时，等待耗尽的调用应响应 context 取消，不永久阻塞
+	cancelCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := NewId(cancelCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded when waiting on stalled clock, got %v", err)
+	}
+
+	// 场景 2：耗尽等待期间发生时钟回拨，应跳出等待并翻转 timeBackBit（bit 1）
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		fakeNowMilli.Store(baseMilli - 10)
+	}()
+	id, err := NewId(ctx)
+	if err != nil {
+		t.Fatalf("NewId should recover on clock backward during overflow wait, got %v", err)
+	}
+	// seqLength=1, EndBitsLength=0 => timeBackShift = 1
+	if got := (id >> 1) & 1; got != 1 {
+		t.Fatalf("expected timeBackBit flipped to 1 on backward during overflow wait, got %d", got)
+	}
+}
+
+func TestCalcTimestampAllUnitsAndGetNowTimeSeq(t *testing.T) {
+	ctx := context.Background()
+	tsMilli := int64(172800000) // 正好 2 天 = 48 小时 = 2880 分钟 = 172800 秒
+
+	if got := calcTimestamp(ctx, tsMilli, consts.TimeUnitMillisecond); got != tsMilli {
+		t.Fatalf("ms = %d, want %d", got, tsMilli)
+	}
+	if got := calcTimestamp(ctx, tsMilli, consts.TimeUnitSecond); got != 172800 {
+		t.Fatalf("sec = %d, want 172800", got)
+	}
+	if got := calcTimestamp(ctx, tsMilli, consts.TimeUnitMinute); got != 2880 {
+		t.Fatalf("min = %d, want 2880", got)
+	}
+	if got := calcTimestamp(ctx, tsMilli, consts.TimeUnitHour); got != 48 {
+		t.Fatalf("hour = %d, want 48", got)
+	}
+	if got := calcTimestamp(ctx, tsMilli, consts.TimeUnitDay); got != 2 {
+		t.Fatalf("day = %d, want 2", got)
+	}
+
+	// GetNowTimeSeq：未初始化（timeUnit==0）返回缓存值，初始化后返回实时计算值
+	prevUnit := timeUnit
+	prevNow := nowTimeSeq.Load()
+	t.Cleanup(func() {
+		timeUnit = prevUnit
+		nowTimeSeq.Store(prevNow)
+	})
+	timeUnit = 0
+	nowTimeSeq.Store(12345)
+	if got := GetNowTimeSeq(ctx); got != 12345 {
+		t.Fatalf("GetNowTimeSeq uninitialized = %d, want 12345", got)
+	}
+
+	conf := newTestConfig()
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 3, Version: 1, DelFlag: 2}}
+	initCtx := initTestWorker(t, conf, sdb)
+	if got := GetNowTimeSeq(initCtx); got <= 0 {
+		t.Fatalf("GetNowTimeSeq initialized should be positive, got %d", got)
+	}
+}
+
+func TestActivateWorkerPaths(t *testing.T) {
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	prevDb := db.Db
+	t.Cleanup(func() { db.Db = prevDb })
+
+	// 1. GetWorkerId 在 currentWorker == nil 时安全返回 0
+	prevWorker := currentWorker.Load()
+	currentWorker.Store(nil)
+	if got := GetWorkerId(ctx); got != 0 {
+		t.Fatalf("expected GetWorkerId=0 when nil, got %d", got)
+	}
+	currentWorker.Store(prevWorker)
+
+	// 2. PriorityEqualCodeWorkId=true 且成功复用历史 worker
+	conf := newTestConfig()
+	conf.PriorityEqualCodeWorkId = true
+	sdb := &stubDb{
+		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
+			return &model.RaindropWorker{Id: 13, Code: code, Version: 5, DelFlag: 2}, nil
+		},
+	}
+	db.Db = sdb
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init with before worker reuse failed: %v", err)
+	}
+	if got := GetWorkerId(ctx); got != 13 {
+		t.Fatalf("expected reused workerId=13, got %d", got)
+	}
+
+	// 3. PriorityEqualCodeWorkId=true 历史复用 CAS 失败，回退空闲列表并跳过首个被抢槽位，抢到第 2 个
+	var attempts int
+	sdb = &stubDb{
+		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
+			return &model.RaindropWorker{Id: 13, Code: code, Version: 5, DelFlag: 2}, nil
+		},
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return []model.RaindropWorker{
+				{Id: 1, Version: 1, DelFlag: 2},
+				{Id: 2, Version: 1, DelFlag: 2},
+			}, nil
+		},
+		activateFn: func(_ context.Context, id int64, code string, unit int, ver int64) (*model.RaindropWorker, error) {
+			attempts++
+			if id == 13 || id == 1 {
+				return nil, nil // 模拟 CAS 失配
+			}
+			now := time.Now()
+			return &model.RaindropWorker{Id: id, Code: code, TimeUnit: consts.TimeUnit(unit), HeartbeatTime: now, UpdateTime: now, Version: ver + 1, DelFlag: 2}, nil
+		},
+	}
+	db.Db = sdb
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init fallback to 2nd free worker failed: %v", err)
+	}
+	if got := GetWorkerId(ctx); got != 2 || attempts != 3 {
+		t.Fatalf("expected workerId=2 after 3 attempts, got id=%d attempts=%d", got, attempts)
+	}
+
+	// 4. 分钟/小时/天时间粒度对应的空闲阈值窗口检查
+	unitCases := []struct {
+		unit       consts.TimeUnit
+		tsLen      int
+		extraDelay time.Duration
+	}{
+		{consts.TimeUnitMinute, 26, time.Minute},
+		{consts.TimeUnitHour, 20, time.Hour},
+		{consts.TimeUnitDay, 16, 24 * time.Hour},
+	}
+	for _, uc := range unitCases {
+		c := newTestConfig()
+		c.TimeUnit = uc.unit
+		c.TimeStampLength = uc.tsLen
+		var captured time.Time
+		db.Db = &stubDb{
+			queryFreeFn: func(_ context.Context, hb time.Time) ([]model.RaindropWorker, error) {
+				captured = hb
+				return []model.RaindropWorker{{Id: 4, Version: 1, DelFlag: 2}}, nil
+			},
+		}
+		before := time.Now()
+		if err := Init(ctx, c); err != nil {
+			t.Fatalf("Init unit=%d failed: %v", uc.unit, err)
+		}
+		expectedOffset := time.Duration(consts.HeartbeatTimeInterval*4)*time.Second + uc.extraDelay
+		diff := before.Sub(captured)
+		if diff < expectedOffset-2*time.Second || diff > expectedOffset+2*time.Second {
+			t.Fatalf("unit=%d unexpected heartbeatMaxTime offset: %v, want ~%v", uc.unit, diff, expectedOffset)
+		}
+	}
+
+	// 5. QueryFreeWorkers 报错、空列表与全部 CAS 失配
+	queryErr := errors.New("query free failed")
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return nil, queryErr
+		},
+	}
+	if err := Init(ctx, newTestConfig()); !errors.Is(err, queryErr) {
+		t.Fatalf("expected queryErr, got %v", err)
+	}
+
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return nil, nil
+		},
+	}
+	if err := Init(ctx, newTestConfig()); !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
+		t.Fatalf("expected ErrMsgWorkersNotAvailable for empty list, got %v", err)
+	}
+
+	db.Db = &stubDb{
+		queryFreeFn: func(_ context.Context, _ time.Time) ([]model.RaindropWorker, error) {
+			return []model.RaindropWorker{{Id: 1, Version: 1}}, nil
+		},
+		activateFn: func(_ context.Context, _ int64, _ string, _ int, _ int64) (*model.RaindropWorker, error) {
+			return nil, nil
+		},
+	}
+	if err := Init(ctx, newTestConfig()); !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
+		t.Fatalf("expected ErrMsgWorkersNotAvailable when all CAS miss, got %v", err)
+	}
+}
+
+func TestWaitNextTimeSeqMinuteSecondAndDebugBranches(t *testing.T) {
+	// 1. 分钟粒度：序列耗尽不等待直接返回 ErrMsgIdSeqReachesMaxValueError
+	// seqLength = 63 - 50 - 10 - 1 - 1 = 1 => maxIdSeq = 1
+	minConf := newTestConfig()
+	minConf.TimeUnit = consts.TimeUnitMinute
+	minConf.TimeStampLength = 50
+	minConf.WorkIdLength = 10
+	minConf.ServiceMinWorkId = 1
+	minConf.ServiceMaxWorkId = 1023
+	minConf.EndBitsLength = 1
+	minConf.EndBitsValue = 0
+
+	var fakeNowMilli atomic.Int64
+	baseMilli := time.Date(2026, 6, 1, 0, 10, 0, 0, time.UTC).UnixMilli()
+	fakeNowMilli.Store(baseMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 5, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, minConf, sdb)
+
+	for i := 0; i < 2; i++ {
+		if _, err := NewId(ctx); err != nil {
+			t.Fatalf("minute NewId #%d failed: %v", i, err)
+		}
+		if _, err := NewIdByCode(ctx, "biz"); err != nil {
+			t.Fatalf("minute NewIdByCode #%d failed: %v", i, err)
+		}
+	}
+	if _, err := NewId(ctx); !errors.Is(err, consts.ErrMsgIdSeqReachesMaxValueError) {
+		t.Fatalf("minute NewId overflow should return ErrMsgIdSeqReachesMaxValueError, got %v", err)
+	}
+	if _, err := NewIdByCode(ctx, "biz"); !errors.Is(err, consts.ErrMsgIdSeqReachesMaxValueError) {
+		t.Fatalf("minute NewIdByCode overflow should return ErrMsgIdSeqReachesMaxValueError, got %v", err)
+	}
+
+	// 2. 秒粒度 + Debug 日志：耗尽等待并在时钟前进 1 秒后继续产出（同时覆盖 NewId 与 NewIdByCode）
+	secConf := newTestConfig()
+	secConf.Logger = logger.New(discardWriter{}, logger.Debug, false)
+	secConf.TimeUnit = consts.TimeUnitSecond
+	secConf.TimeStampLength = 51
+	secConf.WorkIdLength = 10
+	secConf.ServiceMinWorkId = 1
+	secConf.ServiceMaxWorkId = 1023
+	secConf.EndBitsLength = 0
+	secConf.EndBitsValue = 0
+
+	ctx = initTestWorker(t, secConf, sdb)
+	for i := 0; i < 2; i++ {
+		if _, err := NewId(ctx); err != nil {
+			t.Fatalf("sec NewId #%d failed: %v", i, err)
+		}
+		if _, err := NewIdByCode(ctx, "sec_biz"); err != nil {
+			t.Fatalf("sec NewIdByCode #%d failed: %v", i, err)
+		}
+	}
+
+	// 触发 NewId 秒级等待并推进 1 秒
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		fakeNowMilli.Add(1000)
+	}()
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("sec NewId overflow wait failed: %v", err)
+	}
+
+	// 触发 NewIdByCode 秒级等待并推进 1 秒（当前时间已前进 1 秒，先填满 2 个再触发第 3 个等待）
+	for i := 0; i < 2; i++ {
+		if _, err := NewIdByCode(ctx, "sec_biz"); err != nil {
+			t.Fatalf("sec NewIdByCode refill #%d failed: %v", i, err)
+		}
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		fakeNowMilli.Add(1000)
+	}()
+	if _, err := NewIdByCode(ctx, "sec_biz"); err != nil {
+		t.Fatalf("sec NewIdByCode overflow wait failed: %v", err)
+	}
+
+	// 3. 等待期间租约失活应立即退出返回 ErrMsgWorkerLeaseLost
+	for i := 0; i < 2; i++ {
+		if _, err := NewId(ctx); err != nil {
+			t.Fatalf("refill NewId #%d failed: %v", i, err)
+		}
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		workerLeaseValid.Store(false)
+	}()
+	if _, err := NewId(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost when lease lost during wait, got %v", err)
+	}
+}
+
+func TestHeartbeatEdgeBranches(t *testing.T) {
+	conf := newTestConfig()
+	conf.Logger = logger.New(discardWriter{}, logger.Debug, false)
+
+	// 1. currentWorker == nil 时返回 ErrMsgWorkerLeaseLost
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 6, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+	currentWorker.Store(nil)
+	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost when currentWorker is nil, got %v", err)
+	}
+
+	// 2. HeartbeatWorker 返回 (nil, nil) 时熔断租约
+	sdb.heartbeatFn = func(_ context.Context, _ *model.RaindropWorker) (*model.RaindropWorker, error) {
+		return nil, nil
+	}
+	ctx = initTestWorker(t, conf, sdb)
+	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost when HeartbeatWorker returns nil, got %v", err)
+	}
+	if workerLeaseValid.Load() {
+		t.Fatal("expected workerLeaseValid=false after nil heartbeat response")
+	}
+
+	// 3. Debug 级别 + UpdateTime 与 HeartbeatTime 偏差超 30s + 正常续期 deadline
+	now := time.Now()
+	sdb.heartbeatFn = func(_ context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+		next := *w
+		next.Version++
+		next.HeartbeatTime = now
+		next.UpdateTime = now.Add(time.Duration(consts.HeartbeatTimeInterval+10) * time.Second)
+		return &next, nil
+	}
+	ctx = initTestWorker(t, conf, sdb)
+	workerLeaseDeadline.Store(time.Now().Add(time.Minute).UnixNano())
+	if err := heartbeat(ctx); err != nil {
+		t.Fatalf("expected heartbeat to succeed despite time-drift warning, got %v", err)
+	}
+
+	// 4. 瞬时 DB 错误期间超过 deadline 应自动置租约失活
+	transientErr := errors.New("slow db timeout")
+	sdb.heartbeatFn = func(_ context.Context, _ *model.RaindropWorker) (*model.RaindropWorker, error) {
+		// 模拟请求耗时后超过了 deadline
+		workerLeaseDeadline.Store(time.Now().Add(-time.Second).UnixNano())
+		return nil, transientErr
+	}
+	workerLeaseDeadline.Store(time.Now().Add(time.Minute).UnixNano())
+	if err := heartbeat(ctx); !errors.Is(err, transientErr) {
+		t.Fatalf("expected transientErr, got %v", err)
+	}
+	if workerLeaseValid.Load() {
+		t.Fatal("expected workerLeaseValid=false when transient error finishes past deadline")
+	}
+
+	// 5. 心跳返回成功期间外部已将租约置失活，不得覆写 currentWorker
+	sdb.heartbeatFn = func(_ context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+		workerLeaseValid.Store(false)
+		next := *w
+		next.Version++
+		next.HeartbeatTime = time.Now()
+		next.UpdateTime = next.HeartbeatTime
+		return &next, nil
+	}
+	ctx = initTestWorker(t, conf, sdb)
+	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost when lease invalidated mid-heartbeat, got %v", err)
+	}
+}
+
+
+
+
+
+
+

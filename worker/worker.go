@@ -16,12 +16,29 @@ import (
 	"time"
 )
 
+const (
+	// workerLeaseDuration 节点租约安全有效期（空闲回收阈值 4 个心跳周期扣除 1 个时钟误差周期）
+	workerLeaseDuration = time.Duration(consts.HeartbeatTimeInterval*3) * time.Second
+)
+
 var (
-	workerCode string
-	timeUnit   consts.TimeUnit
-	logLevel   logger.LogLevel
-	log        logger.ILogger
-	worker     *model.RaindropWorker
+	workerCode    string
+	timeUnit      consts.TimeUnit
+	logLevel      logger.LogLevel
+	log           logger.ILogger
+	currentWorker atomic.Pointer[model.RaindropWorker]
+
+	// nowUnixMilli 当前毫秒时间获取函数（默认直读系统时钟，测试可替换）
+	nowUnixMilli = func() int64 { return time.Now().UnixMilli() }
+
+	// bgTasksLock 保护后台心跳协程取消函数，避免重复 Init 泄漏 goroutine
+	bgTasksLock sync.Mutex
+	bgCancel    context.CancelFunc
+
+	// workerLeaseValid 标记当前 worker 租约是否有效
+	workerLeaseValid atomic.Bool
+	// workerLeaseDeadline 租约截止时间（UnixNano），0 表示不限期（如 SkipHeartbeat 模式）
+	workerLeaseDeadline atomic.Int64
 
 	// idMode id模式
 	idMode   string
@@ -58,21 +75,24 @@ var (
 	// newIdSeq 获取新id同一时间的自增序列
 	newIdSeq atomic.Int64
 
-	// newCodeLockLock 基于code获取新id的生成code锁的锁
-	newCodeLockLock sync.Mutex
-	// newIdByCodeLockMap 获取基于code新id的锁
-	newIdByCodeLockMap = make(map[string]sync.Mutex)
-	// newIdByCodeTimeSeqMap 上次的获取基于code新id时间序列
-	newIdByCodeTimeSeqMap = make(map[string]atomic.Int64)
-	// newIdByCodeTimeBackValueMap 基于code 时间回拨值
-	newIdByCodeTimeBackValueMap = make(map[string]atomic.Int64)
-	// newIdByCodeSeqMap 获取基于code新id同一时间的自增序列
-	newIdByCodeSeqMap = make(map[string]atomic.Int64)
+	// codeStates 基于code存储各业务独立的锁、上次时间序列、回拨位与流水号 (*codeState)
+	codeStates sync.Map
 )
+
+type codeState struct {
+	mu            sync.Mutex
+	lastTimeSeq   int64
+	timeBackValue int64
+	seq           int64
+}
 
 // Init 初始化worker
 func Init(ctx context.Context, conf config.RainDropConfig) error {
-	log = conf.Logger
+	if conf.Logger != nil {
+		log = conf.Logger
+	} else {
+		log = logger.NewDefault()
+	}
 	logLevel = log.GetLogLevel()
 
 	w, err := activateWorker(ctx, conf)
@@ -83,36 +103,78 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 		log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
 		return consts.ErrMsgWorkersNotAvailable
 	}
-	worker = w
+	currentWorker.Store(w)
 
 	initParams(ctx, conf)
 
 	err = calcNowTimeSeq(ctx)
 	if err != nil {
+		workerLeaseValid.Store(false)
+		workerLeaseDeadline.Store(0)
 		return err
 	}
+
+	workerLeaseValid.Store(true)
+	stopBackgroundTasks()
 
 	if v := ctx.Value(consts.ProjectName); v != nil {
 		// 支持单元测试，跳过启动心跳线程
 		if consts.SkipHeartbeat == v.(string) {
+			workerLeaseDeadline.Store(0)
 			return nil
 		}
 	}
 
-	go startHeartbeat(ctx)
-	go startCalcNowTimeSeq(ctx)
+	workerLeaseDeadline.Store(time.Now().Add(workerLeaseDuration).UnixNano())
+	hbCtx, cancel := context.WithCancel(ctx)
+	bgTasksLock.Lock()
+	bgCancel = cancel
+	bgTasksLock.Unlock()
+	go startHeartbeat(hbCtx, cancel)
 
 	return nil
 }
 
+func stopBackgroundTasks() {
+	bgTasksLock.Lock()
+	defer bgTasksLock.Unlock()
+	if bgCancel != nil {
+		bgCancel()
+		bgCancel = nil
+	}
+}
+
 // GetWorkerId 获得WorkerId
 func GetWorkerId(ctx context.Context) int64 {
-	return worker.Id
+	if w := currentWorker.Load(); w != nil {
+		return w.Id
+	}
+	return 0
+}
+
+func checkWorkerLease() error {
+	if !workerLeaseValid.Load() {
+		return consts.ErrMsgWorkerLeaseLost
+	}
+	if deadline := workerLeaseDeadline.Load(); deadline > 0 && time.Now().UnixNano() > deadline {
+		workerLeaseValid.Store(false)
+		return consts.ErrMsgWorkerLeaseLost
+	}
+	return nil
 }
 
 // GetNowTimeSeq 获得NowTimeSeq
 func GetNowTimeSeq(ctx context.Context) int64 {
+	if timeUnit != 0 {
+		return currentTimeSeq(ctx)
+	}
 	return nowTimeSeq.Load()
+}
+
+func currentTimeSeq(ctx context.Context) int64 {
+	seq := calcTimestamp(ctx, nowUnixMilli(), timeUnit)
+	nowTimeSeq.Store(seq)
+	return seq
 }
 
 // calcTimestamp 计算时间戳
@@ -135,11 +197,16 @@ func calcTimestamp(ctx context.Context, timestampMilli int64, timeUnit consts.Ti
 // initParams 初始化参数
 func initParams(ctx context.Context, conf config.RainDropConfig) {
 	idMode = strings.ToLower(conf.IdMode)
-	workerId = worker.Id
+	if w := currentWorker.Load(); w != nil {
+		workerId = w.Id
+	}
 	timeUnit = conf.TimeUnit
 
 	timeBackInitValue = int64(conf.TimeBackBitValue)
 	timeBackBitValue.Store(timeBackInitValue)
+	newIdLastTimeSeq.Store(0)
+	newIdSeq.Store(0)
+	codeStates.Clear()
 	endBitsValue = int64(conf.EndBitsValue)
 
 	startTime = calcTimestamp(ctx, conf.StartTimeStamp.UnixMilli(), conf.TimeUnit)
@@ -175,7 +242,7 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 		w, e := db.Db.GetBeforeWorker(ctx, workerCode)
 
 		if e != nil {
-			return nil, err
+			return nil, e
 		}
 		if w != nil {
 			w, e = db.Db.ActivateWorker(ctx, w.Id, workerCode, int(timeUnit), w.Version)
@@ -215,12 +282,55 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 	return nil, nil
 }
 
+func waitNextTimeSeq(ctx context.Context, lastTimeSeq int64, code string, seq int64) (int64, error) {
+	if timeUnit != consts.TimeUnitMillisecond && timeUnit != consts.TimeUnitSecond {
+		if code != "" {
+			log.Error(ctx, fmt.Sprintf("code:%s, timeUnit: %d, timeSeq: %d, seq: %d, maxIdSeq: %d",
+				code, int(timeUnit), lastTimeSeq, seq, maxIdSeq))
+		} else {
+			log.Error(ctx, fmt.Sprintf("timeUnit: %d, timeSeq: %d, seq: %d, maxIdSeq: %d",
+				int(timeUnit), lastTimeSeq, seq, maxIdSeq))
+		}
+		return 0, consts.ErrMsgIdSeqReachesMaxValueError
+	}
+
+	sleepInterval := 100 * time.Microsecond
+	if timeUnit == consts.TimeUnitSecond {
+		sleepInterval = 10 * time.Millisecond
+	}
+	if logLevel <= logger.Debug {
+		log.Debug(ctx, fmt.Sprintf("code:%s, timeUnit:%d wait next timeSeq %d, seq: %d, maxIdSeq: %d",
+			code, int(timeUnit), lastTimeSeq, seq, maxIdSeq))
+	}
+
+	timer := time.NewTimer(sleepInterval)
+	defer timer.Stop()
+	for {
+		if err := checkWorkerLease(); err != nil {
+			return 0, err
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-timer.C:
+		}
+		timestamp := currentTimeSeq(ctx)
+		if timestamp != lastTimeSeq {
+			return timestamp, nil
+		}
+		timer.Reset(sleepInterval)
+	}
+}
+
 func NewId(ctx context.Context) (int64, error) {
+	if err := checkWorkerLease(); err != nil {
+		return 0, err
+	}
 	newIdLock.Lock()
 	defer newIdLock.Unlock()
 
 	timeBackValue := timeBackBitValue.Load()
-	timestamp := nowTimeSeq.Load()
+	timestamp := currentTimeSeq(ctx)
 	lastTimeSeq := newIdLastTimeSeq.Load()
 
 	var seq int64
@@ -229,33 +339,10 @@ func NewId(ctx context.Context) (int64, error) {
 		seq = newIdSeq.Add(1)
 		if seq > maxIdSeq {
 			// 超过了序列最大值
-			// 毫秒，秒还能抢救一下
-			if timeUnit == consts.TimeUnitMillisecond {
-				if logLevel <= logger.Debug {
-					log.Debug(ctx, fmt.Sprintf("millisecond unit sleep %d, seq: %d, maxIdSeq: %d", timestamp, seq, maxIdSeq))
-				}
-				for {
-					timestamp = nowTimeSeq.Load()
-					if timestamp > lastTimeSeq {
-						break
-					}
-				}
-			} else if timeUnit == consts.TimeUnitSecond {
-				if logLevel <= logger.Debug {
-					log.Debug(ctx, fmt.Sprintf("second unit sleep %d, seq: %d, maxIdSeq: %d", timestamp, seq, maxIdSeq))
-				}
-				for {
-					time.Sleep(time.Duration(10) * time.Millisecond)
-					timestamp = nowTimeSeq.Load()
-					if timestamp > lastTimeSeq {
-						break
-					}
-				}
-			} else {
-				// 不是毫秒或秒时间单位，不等待直接返回错误
-				log.Error(ctx, fmt.Sprintf("timeUnit: %d, timeSeq: %d, seq: %d, maxIdSeq: %d",
-					int(timeUnit), timestamp, seq, maxIdSeq))
-				return 0, consts.ErrMsgIdSeqReachesMaxValueError
+			var err error
+			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, "", seq)
+			if err != nil {
+				return 0, err
 			}
 			seq = 0
 			newIdSeq.Store(0)
@@ -276,12 +363,6 @@ func NewId(ctx context.Context) (int64, error) {
 		newIdLastTimeSeq.Store(timestamp)
 	}
 
-	//log.Debug(ctx, fmt.Sprintf("timestamp:%d, startTime:%d, timeStampShift:%d\n", timestamp, startTime, timeStampShift))
-	//log.Debug(ctx, fmt.Sprintf("workerId:%d, workerIdShift:%d\n", workerId, workerIdShift))
-	//log.Debug(ctx, fmt.Sprintf("timeBackValue:%d, timeBackShift:%d\n", timeBackValue, timeBackShift))
-	//log.Debug(ctx, fmt.Sprintf("seq:%d, seqShift:%d\n", seq, seqShift))
-	//log.Debug(ctx, fmt.Sprintf("endBitsValue：%d\n", endBitsValue))
-
 	return ((timestamp - startTime) << timeStampShift) |
 		(workerId << workerIdShift) |
 		(timeBackValue << timeBackShift) |
@@ -290,84 +371,46 @@ func NewId(ctx context.Context) (int64, error) {
 }
 
 func NewIdByCode(ctx context.Context, code string) (int64, error) {
-
-	if lock, ok := newIdByCodeLockMap[code]; ok {
-		lock.Lock()
-		lock.Unlock()
-	} else {
-		generateCodeLock(ctx, code)
-		if lock, ok = newIdByCodeLockMap[code]; ok {
-			lock.Lock()
-			lock.Unlock()
-		} else {
-			return 0, consts.ErrMsgGetCodeLockFail
-		}
+	if err := checkWorkerLease(); err != nil {
+		return 0, err
 	}
+	st := getCodeState(code)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
-	timeBack, _ := newIdByCodeTimeBackValueMap[code]
-	timeBackValue := timeBack.Load()
-	timestamp := nowTimeSeq.Load()
-
-	codeIdSeq, _ := newIdByCodeSeqMap[code]
-
-	lastTime, _ := newIdByCodeTimeSeqMap[code]
-	lastTimeSeq := lastTime.Load()
+	timeBackValue := st.timeBackValue
+	timestamp := currentTimeSeq(ctx)
+	lastTimeSeq := st.lastTimeSeq
 
 	var seq int64
 	if lastTimeSeq == timestamp {
-		// 时间戳未发生变化，需要增加newIdSeq
-		seq = codeIdSeq.Add(1)
+		// 时间戳未发生变化，需要增加seq
+		st.seq++
+		seq = st.seq
 		if seq > maxIdSeq {
 			// 超过了序列最大值
-
-			// 毫秒，秒还能抢救一下
-			if timeUnit == consts.TimeUnitMillisecond {
-				if logLevel <= logger.Debug {
-					log.Debug(ctx, fmt.Sprintf("code:%s, millisecond unit sleep %d, seq: %d, maxIdSeq: %d", code, timestamp, seq, maxIdSeq))
-				}
-				for {
-					timestamp = nowTimeSeq.Load()
-					if timestamp != lastTimeSeq {
-						break
-					}
-				}
-			} else if timeUnit == consts.TimeUnitSecond {
-				if logLevel <= logger.Debug {
-					log.Debug(ctx, fmt.Sprintf("code:%s, second unit sleep %d, seq: %d, maxIdSeq: %d", code, timestamp, seq, maxIdSeq))
-				}
-				for {
-					time.Sleep(time.Duration(10) * time.Millisecond)
-					timestamp = nowTimeSeq.Load()
-					if timestamp != lastTimeSeq {
-						break
-					}
-				}
-			} else {
-				// 不是毫秒或秒时间单位，不等待直接返回错误
-				log.Error(ctx, fmt.Sprintf("code:%s, timeUnit: %d, timeSeq: %d, seq: %d, maxIdSeq: %d",
-					code, int(timeUnit), timestamp, seq, maxIdSeq))
-				return 0, consts.ErrMsgIdSeqReachesMaxValueError
+			var err error
+			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, code, seq)
+			if err != nil {
+				return 0, err
 			}
 			seq = 0
-			codeIdSeq.Store(0)
+			st.seq = 0
 		}
 	} else {
 		seq = 0
-		codeIdSeq.Store(0)
+		st.seq = 0
 	}
-	newIdByCodeSeqMap[code] = codeIdSeq
 
 	if lastTimeSeq > timestamp {
 		log.Error(ctx, fmt.Sprintf("timeUnit:%d, lastTimeSeq: %d, timestamp: %d ", int(timeUnit), lastTimeSeq, timestamp),
 			consts.ErrMsgServerClockBackwardsError)
 		// timeBackValue 取反，避免重复
 		timeBackValue = timeBackValue ^ 1
-		timeBackBitValue.Store(timeBackValue)
-		newIdByCodeTimeBackValueMap[code] = timeBackBitValue
+		st.timeBackValue = timeBackValue
 	}
 	if lastTimeSeq != timestamp {
-		lastTime.Store(timestamp)
-		newIdByCodeTimeSeqMap[code] = lastTime
+		st.lastTimeSeq = timestamp
 	}
 
 	return ((timestamp - startTime) << timeStampShift) |
@@ -375,28 +418,15 @@ func NewIdByCode(ctx context.Context, code string) (int64, error) {
 		(timeBackValue << timeBackShift) |
 		(seq << seqShift) |
 		endBitsValue, nil
-
-	return 0, nil
 }
 
-func generateCodeLock(ctx context.Context, code string) {
-	newCodeLockLock.Lock()
-	defer newCodeLockLock.Unlock()
-
-	if _, ok := newIdByCodeTimeSeqMap[code]; ok {
-		return
+func getCodeState(code string) *codeState {
+	if v, ok := codeStates.Load(code); ok {
+		return v.(*codeState)
 	}
-
-	var lastTime atomic.Int64
-	var seq atomic.Int64
-	var timeBackValue atomic.Int64
-	var codeLock sync.Mutex
-	lastTime.Store(0)
-	seq.Store(0)
-	timeBackValue.Store(timeBackInitValue)
-
-	newIdByCodeTimeBackValueMap[code] = timeBackBitValue
-	newIdByCodeLockMap[code] = codeLock
-	newIdByCodeTimeSeqMap[code] = lastTime
-	newIdByCodeSeqMap[code] = seq
+	st := &codeState{
+		timeBackValue: timeBackInitValue,
+	}
+	actual, _ := codeStates.LoadOrStore(code, st)
+	return actual.(*codeState)
 }

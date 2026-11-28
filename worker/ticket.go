@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/db"
 	"github.com/treeyh/raindrop/logger"
@@ -27,8 +28,11 @@ func NewTicket(dur time.Duration, f Fun) *Ticket {
 
 // Start 启动定时器需要执行的任务
 func (t *Ticket) Start(ctx context.Context) {
+	defer t.ticket.Stop()
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-t.ticket.C:
 			t.runner(ctx)
 		}
@@ -37,40 +41,63 @@ func (t *Ticket) Start(ctx context.Context) {
 
 // calcNowTimeSeq 计算当前时间戳流水
 func calcNowTimeSeq(ctx context.Context) error {
-	seq := calcTimestamp(ctx, time.Now().UnixMilli(), timeUnit)
-	nowTimeSeq.Store(seq)
+	currentTimeSeq(ctx)
 	return nil
 }
 
-func startCalcNowTimeSeq(ctx context.Context) {
-	if timeUnit == consts.TimeUnitMillisecond {
-		ticket := NewTicket(time.Duration(1)*time.Millisecond, calcNowTimeSeq)
-		ticket.Start(ctx)
-	} else {
-		ticket := NewTicket(time.Duration(1)*time.Second, calcNowTimeSeq)
-		ticket.Start(ctx)
-	}
-}
-
 // startHeartbeat 启动心跳
-func startHeartbeat(ctx context.Context) {
-	ticket := NewTicket(time.Duration(consts.HeartbeatTimeInterval)*time.Second, heartbeat)
+func startHeartbeat(ctx context.Context, cancel context.CancelFunc) {
+	defer cancel()
+	ticket := NewTicket(time.Duration(consts.HeartbeatTimeInterval)*time.Second, func(ctx context.Context) error {
+		err := heartbeat(ctx)
+		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+			cancel()
+		}
+		return err
+	})
 	ticket.Start(ctx)
 }
 
 func heartbeat(ctx context.Context) error {
-	log.Info(ctx, "worker heartbeat. workerId: "+strconv.FormatInt(worker.Id, 10))
-	w, err := db.Db.HeartbeatWorker(ctx, worker)
+	if err := checkWorkerLease(); err != nil {
+		return err
+	}
+	w := currentWorker.Load()
+	if w == nil {
+		workerLeaseValid.Store(false)
+		return consts.ErrMsgWorkerLeaseLost
+	}
+
+	log.Info(ctx, "worker heartbeat. workerId: "+strconv.FormatInt(w.Id, 10))
+	updated, err := db.Db.HeartbeatWorker(ctx, w)
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
+		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+			workerLeaseValid.Store(false)
+		} else if deadline := workerLeaseDeadline.Load(); deadline > 0 && time.Now().UnixNano() > deadline {
+			workerLeaseValid.Store(false)
+		}
+		return err
 	}
+	if updated == nil {
+		log.Error(ctx, consts.ErrMsgWorkerLeaseLost.Error()+". worker heartbeat returned nil")
+		workerLeaseValid.Store(false)
+		return consts.ErrMsgWorkerLeaseLost
+	}
+
 	if logLevel <= logger.Debug {
-		log.Debug(ctx, "worker heartbeat worker: "+utils.ToJsonIgnoreError(w))
+		log.Debug(ctx, "worker heartbeat worker: "+utils.ToJsonIgnoreError(updated))
 	}
-	if w.UpdateTime.Unix() > w.HeartbeatTime.Unix()+consts.HeartbeatTimeInterval ||
-		w.UpdateTime.Unix() < w.HeartbeatTime.Unix()-consts.HeartbeatTimeInterval {
-		log.Error(ctx, consts.ErrMsgDatabaseServerTimeInterval.Error()+". worker:"+utils.ToJsonIgnoreError(w))
+	if updated.UpdateTime.Unix() > updated.HeartbeatTime.Unix()+consts.HeartbeatTimeInterval ||
+		updated.UpdateTime.Unix() < updated.HeartbeatTime.Unix()-consts.HeartbeatTimeInterval {
+		log.Error(ctx, consts.ErrMsgDatabaseServerTimeInterval.Error()+". worker:"+utils.ToJsonIgnoreError(updated))
 	}
-	worker = w
-	return err
+	if !workerLeaseValid.Load() {
+		return consts.ErrMsgWorkerLeaseLost
+	}
+	currentWorker.Store(updated)
+	if workerLeaseDeadline.Load() > 0 {
+		workerLeaseDeadline.Store(time.Now().Add(workerLeaseDuration).UnixNano())
+	}
+	return nil
 }

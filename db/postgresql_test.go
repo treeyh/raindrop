@@ -1,0 +1,452 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/treeyh/raindrop/config"
+	"github.com/treeyh/raindrop/consts"
+	"github.com/treeyh/raindrop/logger"
+	"github.com/treeyh/raindrop/model"
+)
+
+type fakeCountRow struct {
+	count int
+	err   error
+}
+
+func (r fakeCountRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	*(dest[0].(*int)) = r.count
+	return nil
+}
+
+type capturingPgClient struct {
+	fakePgClient
+	lastQuerySQL  string
+	lastQueryArgs []any
+	countRow      *fakeCountRow
+}
+
+func (c *capturingPgClient) QueryRow(_ context.Context, sqlStr string, args ...any) pgx.Row {
+	c.queryCalls++
+	c.lastQuerySQL = sqlStr
+	c.lastQueryArgs = args
+	if c.countRow != nil {
+		return *c.countRow
+	}
+	return c.row
+}
+
+func TestPostgreSqlGetBeforeWorkerNoRowsReturnsNil(t *testing.T) {
+	client := &capturingPgClient{
+		fakePgClient: fakePgClient{
+			row: fakePgRow{err: pgx.ErrNoRows},
+		},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+	pg.InitSql("soc_raindrop_worker")
+
+	w, err := pg.GetBeforeWorker(context.Background(), "127.0.0.1#8080#2#aa:bb")
+	if err != nil {
+		t.Fatalf("expected nil error on pgx.ErrNoRows, got %v", err)
+	}
+	if w != nil {
+		t.Fatalf("expected nil worker on pgx.ErrNoRows, got %+v", w)
+	}
+}
+
+func TestPostgreSqlExistTableChecksCurrentSchema(t *testing.T) {
+	client := &capturingPgClient{
+		countRow: &fakeCountRow{count: 1},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+	pg.InitSql("custom_worker")
+
+	exist, err := pg.ExistTable(context.Background())
+	if err != nil {
+		t.Fatalf("ExistTable failed: %v", err)
+	}
+	if !exist {
+		t.Fatal("expected ExistTable to return true when count == 1")
+	}
+	if !strings.Contains(strings.ToLower(client.lastQuerySQL), "current_schema()") {
+		t.Fatalf("ExistTable SQL must filter by current_schema(), got: %s", client.lastQuerySQL)
+	}
+}
+
+func TestPostgreSqlInitSqlUsesTableScopedIndexes(t *testing.T) {
+	pg := &PostgreSqlDb{}
+	pg.InitSql("custom_worker_tbl")
+
+	if !strings.Contains(pg.createTableSql, `CREATE INDEX IF NOT EXISTS "idx_custom_worker_tbl_hb_time"`) {
+		t.Fatalf("expected table-scoped IF NOT EXISTS hb_time index, got:\n%s", pg.createTableSql)
+	}
+	if !strings.Contains(pg.createTableSql, `CREATE INDEX IF NOT EXISTS "idx_custom_worker_tbl_code"`) {
+		t.Fatalf("expected table-scoped IF NOT EXISTS code index, got:\n%s", pg.createTableSql)
+	}
+	if strings.Contains(pg.createTableSql, "idx_soc_raindrop_worker_") {
+		t.Fatalf("custom table DDL must not hardcode default table index names:\n%s", pg.createTableSql)
+	}
+}
+
+func TestInitPostgreSqlDbAcceptsPrefixedURL(t *testing.T) {
+	prevPool := _pgDbPool
+	prevDb := Db
+	prevLog := log
+	prevTable := tableName
+	t.Cleanup(func() {
+		if _pgDbPool != nil && _pgDbPool != prevPool {
+			_pgDbPool.Close()
+		}
+		_pgDbPool = prevPool
+		Db = prevDb
+		log = prevLog
+		tableName = prevTable
+	})
+
+	err := InitPostgreSqlDb(context.Background(), config.RainDropDbConfig{
+		DbType: consts.DbTypePostgreSQL,
+		DbUrl:  "postgres://user:pass@127.0.0.1:1/testdb?connect_timeout=1",
+	}, logger.New(silentWriter{}, logger.Error, false))
+	if err == nil {
+		t.Fatal("expected connection error against closed port 1, got nil")
+	}
+	if _pgDbPool == nil {
+		t.Fatalf("expected pool config parsed despite ping failure, err=%v", err)
+	}
+	cc := _pgDbPool.Config().ConnConfig
+	if cc.User != "user" || cc.Password != "pass" || cc.Host != "127.0.0.1" || cc.Port != 1 || cc.Database != "testdb" {
+		t.Fatalf("unexpected parsed ConnConfig (possible duplicated postgres:// prefix): user=%q pass=%q host=%q port=%d db=%q",
+			cc.User, cc.Password, cc.Host, cc.Port, cc.Database)
+	}
+}
+
+func TestNormalizePostgresURL(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "postgres scheme preserved",
+			in:   "postgres://user:pass@localhost:5432/mydb",
+			want: "postgres://user:pass@localhost:5432/mydb",
+		},
+		{
+			name: "postgresql scheme preserved",
+			in:   "postgresql://user:pass@localhost:5432/mydb?sslmode=disable",
+			want: "postgresql://user:pass@localhost:5432/mydb?sslmode=disable",
+		},
+		{
+			name: "uppercase scheme trimmed and preserved",
+			in:   "  POSTGRES://user:pass@localhost:5432/mydb  ",
+			want: "POSTGRES://user:pass@localhost:5432/mydb",
+		},
+		{
+			name: "legacy scheme-less URL gets postgres prefix",
+			in:   "user:pass@127.0.0.1:5432/mydb",
+			want: "postgres://user:pass@127.0.0.1:5432/mydb",
+		},
+		{
+			name: "legacy scheme-less URL with query params gets postgres prefix",
+			in:   "user:pass@127.0.0.1:5432/mydb?sslmode=disable",
+			want: "postgres://user:pass@127.0.0.1:5432/mydb?sslmode=disable",
+		},
+		{
+			name: "libpq key-value DSN preserved",
+			in:   "host=127.0.0.1 port=5432 user=proot dbname=test sslmode=disable",
+			want: "host=127.0.0.1 port=5432 user=proot dbname=test sslmode=disable",
+		},
+		{
+			name: "empty string",
+			in:   "   ",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizePostgresURL(tc.in); got != tc.want {
+				t.Fatalf("normalizePostgresURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInitPostgreSqlScriptSchemaConsistency(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "sql", "init_postgresql.sql"))
+	if err != nil {
+		t.Fatalf("failed to read init_postgresql.sql: %v", err)
+	}
+	content := strings.ToLower(string(data))
+	if strings.Contains(content, `"del_flag"`) && strings.Contains(content, "bool") {
+		t.Fatalf("init_postgresql.sql del_flag must be smallint default 2 (not bool) to match code queries:\n%s", string(data))
+	}
+	if !strings.Contains(content, "create index if not exists") {
+		t.Fatalf("init_postgresql.sql indexes should use IF NOT EXISTS:\n%s", string(data))
+	}
+}
+
+type fakeScalarRow struct {
+	val any
+	err error
+}
+
+func (r fakeScalarRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	switch d := dest[0].(type) {
+	case *time.Time:
+		*d = r.val.(time.Time)
+	case *string:
+		*d = r.val.(string)
+	case *int:
+		*d = r.val.(int)
+	}
+	return nil
+}
+
+type fakePgRows struct {
+	pgx.Rows
+	workers []model.RaindropWorker
+	idx     int
+	scanErr error
+	closed  bool
+}
+
+func (r *fakePgRows) Next() bool {
+	if r.idx < len(r.workers) {
+		r.idx++
+		return true
+	}
+	return false
+}
+
+func (r *fakePgRows) Scan(dest ...any) error {
+	if r.scanErr != nil {
+		return r.scanErr
+	}
+	w := r.workers[r.idx-1]
+	*(dest[0].(*int64)) = w.Id
+	*(dest[1].(*string)) = w.Code
+	*(dest[2].(*consts.TimeUnit)) = w.TimeUnit
+	*(dest[3].(*time.Time)) = w.HeartbeatTime
+	*(dest[4].(*time.Time)) = w.CreateTime
+	*(dest[5].(*time.Time)) = w.UpdateTime
+	*(dest[6].(*int64)) = w.Version
+	*(dest[7].(*int)) = w.DelFlag
+	return nil
+}
+
+func (r *fakePgRows) Close() { r.closed = true }
+
+type fakePgTx struct {
+	pgx.Tx
+	execFn     func(sql string) (pgconn.CommandTag, error)
+	commitErr  error
+	committed  bool
+	rolledBack bool
+}
+
+func (tx *fakePgTx) Exec(_ context.Context, sqlStr string, _ ...any) (pgconn.CommandTag, error) {
+	if tx.execFn != nil {
+		return tx.execFn(sqlStr)
+	}
+	return pgconn.NewCommandTag("OK"), nil
+}
+
+func (tx *fakePgTx) Commit(context.Context) error {
+	if tx.commitErr != nil {
+		return tx.commitErr
+	}
+	tx.committed = true
+	return nil
+}
+
+func (tx *fakePgTx) Rollback(context.Context) error {
+	tx.rolledBack = true
+	return nil
+}
+
+type dynamicPgClient struct {
+	execFn     func(sql string) (pgconn.CommandTag, error)
+	queryFn    func(sql string) (pgx.Rows, error)
+	queryRowFn func(sql string) pgx.Row
+	beginFn    func() (pgx.Tx, error)
+}
+
+func (c *dynamicPgClient) Exec(_ context.Context, sqlStr string, _ ...any) (pgconn.CommandTag, error) {
+	return c.execFn(sqlStr)
+}
+func (c *dynamicPgClient) Query(_ context.Context, sqlStr string, _ ...any) (pgx.Rows, error) {
+	return c.queryFn(sqlStr)
+}
+func (c *dynamicPgClient) QueryRow(_ context.Context, sqlStr string, _ ...any) pgx.Row {
+	return c.queryRowFn(sqlStr)
+}
+func (c *dynamicPgClient) Begin(context.Context) (pgx.Tx, error) {
+	return c.beginFn()
+}
+
+func TestPostgreSqlDbCRUDPaths(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+
+	client := &dynamicPgClient{}
+	pg := &PostgreSqlDb{conn: client}
+	pg.InitSql("soc_raindrop_worker")
+
+	// GetNowTime：成功 & 失败
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{val: now} }
+	gotNow, err := pg.GetNowTime(ctx)
+	if err != nil || !gotNow.Equal(now) {
+		t.Fatalf("GetNowTime = (%v, %v), want (%v, nil)", gotNow, err, now)
+	}
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{err: errors.New("pg now fail")} }
+	if _, err := pg.GetNowTime(ctx); err == nil {
+		t.Fatal("expected GetNowTime error")
+	}
+
+	// getDatabaseName：成功 & 失败
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{val: "raindrop_db"} }
+	if name := pg.getDatabaseName(ctx); name != "raindrop_db" {
+		t.Fatalf("getDatabaseName = %q, want raindrop_db", name)
+	}
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{err: errors.New("db name fail")} }
+	if name := pg.getDatabaseName(ctx); name != "" {
+		t.Fatalf("getDatabaseName on err = %q, want empty", name)
+	}
+
+	// ExistTable 报错路径
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{err: errors.New("pg_tables fail")} }
+	if _, err := pg.ExistTable(ctx); err == nil {
+		t.Fatal("expected ExistTable error")
+	}
+
+	// InitTableWorkers：beginId > endId、Begin 失败（带非 nil tx 回滚）、DDL 失败、Insert 失败、成功提交
+	if err := pg.InitTableWorkers(ctx, 5, 1); err == nil {
+		t.Fatal("expected error when beginId > endId")
+	}
+	errTx := &fakePgTx{}
+	client.beginFn = func() (pgx.Tx, error) { return errTx, errors.New("begin fail") }
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !errTx.rolledBack {
+		t.Fatalf("expected Begin error with rollback, err=%v rolledBack=%v", err, errTx.rolledBack)
+	}
+
+	ddlTx := &fakePgTx{
+		execFn: func(s string) (pgconn.CommandTag, error) {
+			if strings.Contains(s, "CREATE TABLE") {
+				return pgconn.CommandTag{}, errors.New("ddl err")
+			}
+			return pgconn.NewCommandTag("OK"), nil
+		},
+	}
+	client.beginFn = func() (pgx.Tx, error) { return ddlTx, nil }
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !ddlTx.rolledBack {
+		t.Fatalf("expected DDL error with rollback, err=%v rolledBack=%v", err, ddlTx.rolledBack)
+	}
+
+	insTx := &fakePgTx{
+		execFn: func(s string) (pgconn.CommandTag, error) {
+			if strings.Contains(s, "INSERT INTO") {
+				return pgconn.CommandTag{}, errors.New("insert err")
+			}
+			return pgconn.NewCommandTag("OK"), nil
+		},
+	}
+	client.beginFn = func() (pgx.Tx, error) { return insTx, nil }
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !insTx.rolledBack {
+		t.Fatalf("expected INSERT error with rollback, err=%v rolledBack=%v", err, insTx.rolledBack)
+	}
+
+	okTx := &fakePgTx{}
+	client.beginFn = func() (pgx.Tx, error) { return okTx, nil }
+	if err := pg.InitTableWorkers(ctx, 1, 3); err != nil || !okTx.committed {
+		t.Fatalf("expected InitTableWorkers commit, err=%v committed=%v", err, okTx.committed)
+	}
+
+	// GetBeforeWorker：命中 & 非 NoRows 报错
+	sample := &model.RaindropWorker{
+		Id: 4, Code: "pg-node", TimeUnit: consts.TimeUnitSecond,
+		HeartbeatTime: now, CreateTime: now, UpdateTime: now, Version: 7, DelFlag: 2,
+	}
+	client.queryRowFn = func(string) pgx.Row { return fakePgRow{worker: sample} }
+	bw, err := pg.GetBeforeWorker(ctx, "pg-node")
+	if err != nil || bw == nil || bw.Id != 4 {
+		t.Fatalf("GetBeforeWorker hit = (%+v, %v)", bw, err)
+	}
+	client.queryRowFn = func(string) pgx.Row { return fakePgRow{err: errors.New("pg io err")} }
+	if _, err := pg.GetBeforeWorker(ctx, "pg-node"); err == nil {
+		t.Fatal("expected GetBeforeWorker IO error")
+	}
+
+	// QueryFreeWorkers：多行成功、Query 报错、Scan 报错
+	pgRows := &fakePgRows{workers: []model.RaindropWorker{*sample}}
+	client.queryFn = func(string) (pgx.Rows, error) { return pgRows, nil }
+	list, err := pg.QueryFreeWorkers(ctx, now)
+	if err != nil || len(list) != 1 || !pgRows.closed {
+		t.Fatalf("QueryFreeWorkers = (%d, %v, closed=%v)", len(list), err, pgRows.closed)
+	}
+	client.queryFn = func(string) (pgx.Rows, error) { return nil, errors.New("query err") }
+	if _, err := pg.QueryFreeWorkers(ctx, now); err == nil {
+		t.Fatal("expected QueryFreeWorkers query error")
+	}
+	errRows := &fakePgRows{workers: []model.RaindropWorker{*sample}, scanErr: errors.New("scan err")}
+	client.queryFn = func(string) (pgx.Rows, error) { return errRows, nil }
+	if _, err := pg.QueryFreeWorkers(ctx, now); err == nil || !errRows.closed {
+		t.Fatalf("expected QueryFreeWorkers scan error with rows closed, err=%v closed=%v", err, errRows.closed)
+	}
+
+	// ActivateWorker：Exec 报错、count!=1、成功、成功但回查失败降级
+	client.execFn = func(string) (pgconn.CommandTag, error) { return pgconn.CommandTag{}, errors.New("exec fail") }
+	if _, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); err == nil {
+		t.Fatal("expected ActivateWorker exec error")
+	}
+	client.execFn = func(string) (pgconn.CommandTag, error) { return pgconn.NewCommandTag("UPDATE 0"), nil }
+	if aw, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); aw != nil || err != nil {
+		t.Fatalf("expected (nil, nil) on ActivateWorker CAS miss, got (%+v, %v)", aw, err)
+	}
+	client.execFn = func(string) (pgconn.CommandTag, error) { return pgconn.NewCommandTag("UPDATE 1"), nil }
+	client.queryRowFn = func(string) pgx.Row { return fakePgRow{worker: sample} }
+	if aw, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); err != nil || aw == nil || aw.Id != 4 {
+		t.Fatalf("ActivateWorker success = (%+v, %v)", aw, err)
+	}
+	client.queryRowFn = func(string) pgx.Row { return fakePgRow{err: errors.New("readback fail")} }
+	if aw, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); err == nil || aw == nil || aw.Version != 7 {
+		t.Fatalf("ActivateWorker fallback = (%+v, %v)", aw, err)
+	}
+
+	// HeartbeatWorker：nil worker & 成功但回查失败返回拷贝
+	if _, err := pg.HeartbeatWorker(ctx, nil); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost on nil worker, got %v", err)
+	}
+	client.execFn = func(string) (pgconn.CommandTag, error) { return pgconn.NewCommandTag("UPDATE 1"), nil }
+	client.queryRowFn = func(string) pgx.Row { return fakePgRow{err: errors.New("readback fail")} }
+	orig := &model.RaindropWorker{Id: 4, Code: "pg-node", Version: 7, DelFlag: 2}
+	hb, err := pg.HeartbeatWorker(ctx, orig)
+	if err != nil || hb == nil || hb.Version != 8 || orig.Version != 7 {
+		t.Fatalf("HeartbeatWorker fallback = (%+v, %v), orig.Version=%d", hb, err, orig.Version)
+	}
+}
+

@@ -2,7 +2,9 @@ package raindrop
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/treeyh/raindrop/config"
@@ -20,7 +22,7 @@ var (
 // Init 初始化
 func Init(ctx context.Context, conf config.RainDropConfig) {
 
-	initLogger(ctx, conf)
+	initLogger(ctx, &conf)
 	log.Info(ctx, "raindrop init. config: "+utils.ToJsonIgnoreError(conf))
 
 	err := config.CheckConfig(ctx, &conf)
@@ -63,30 +65,33 @@ func NewIdContextByCode(ctx context.Context, code string) (int64, error) {
 }
 
 // initLogger 初始化日志
-func initLogger(ctx context.Context, conf config.RainDropConfig) {
+func initLogger(ctx context.Context, conf *config.RainDropConfig) {
 	if conf.Logger != nil {
 		log = conf.Logger
 	} else {
 		log = logger.New(&logger.DefaultWriter{}, logger.Info, true)
+		conf.Logger = log
 	}
 }
 
 // initDb 初始化数据库
 func initDb(ctx context.Context, conf config.RainDropConfig) error {
 	var err error
-	if consts.DbTypeMySql == conf.DbConfig.DbType {
+	dbType := strings.ToLower(strings.TrimSpace(conf.DbConfig.DbType))
+	if consts.DbTypeMySql == dbType {
 		err = db.InitMySqlDb(ctx, conf.DbConfig, log)
-	} else if consts.DbTypePostgreSQL == conf.DbConfig.DbType {
+	} else if consts.DbTypePostgreSQL == dbType {
 		err = db.InitPostgreSqlDb(ctx, conf.DbConfig, log)
 	} else {
-		err = db.InitPostgreSqlDb(ctx, conf.DbConfig, log)
+		err = errors.New("unsupported DbType: " + conf.DbConfig.DbType)
 	}
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
 	log.Debug(ctx, "raindrop database initialization completed.")
-	return err
+	return nil
 }
 
 // initRaindrop 初始化雨滴
@@ -99,6 +104,9 @@ func initRaindrop(ctx context.Context, conf config.RainDropConfig) error {
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
 		return err
+	}
+	if conf.Logger == nil {
+		conf.Logger = log
 	}
 	err = worker.Init(ctx, conf)
 	if err != nil {

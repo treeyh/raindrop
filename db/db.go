@@ -95,7 +95,7 @@ func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l l
 	}
 
 	var err error
-	dbUrl := "postgres://" + strings.TrimSpace(dbConfig.DbUrl)
+	dbUrl := normalizePostgresURL(dbConfig.DbUrl)
 	_pgDbPool, err = pgxpool.New(ctx, dbUrl)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
@@ -111,6 +111,22 @@ func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l l
 	Db = &PostgreSqlDb{}
 	Db.InitSql(tableName)
 	return nil
+}
+
+func normalizePostgresURL(raw string) string {
+	dbUrl := strings.TrimSpace(raw)
+	if dbUrl == "" {
+		return ""
+	}
+	lower := strings.ToLower(dbUrl)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		return dbUrl
+	}
+	// libpq key=value 格式（不含 @）原样透传；其余兼容无 scheme 前缀的历史写法
+	if strings.Contains(dbUrl, "=") && !strings.Contains(dbUrl, "@") {
+		return dbUrl
+	}
+	return "postgres://" + dbUrl
 }
 
 func InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {

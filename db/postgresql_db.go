@@ -8,14 +8,31 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/model"
 )
+
+type pgExecQuerier interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
 
 type PostgreSqlDb struct {
 	tableName      string
 	preSelectSql   string
 	createTableSql string
+	conn           pgExecQuerier
+}
+
+func (m *PostgreSqlDb) client() pgExecQuerier {
+	if m.conn != nil {
+		return m.conn
+	}
+	return _pgDbPool
 }
 
 func (m *PostgreSqlDb) InitSql(tableName string) {
@@ -24,7 +41,6 @@ func (m *PostgreSqlDb) InitSql(tableName string) {
 	m.createTableSql = "CREATE TABLE IF NOT EXISTS \"" + m.tableName + "\" (\n" +
 		"\t\"id\"                   bigint               not null,\n" +
 		"\t\"code\"                 varchar(128)         not null default '',\n" +
-		"\t\"lang_code\"            varchar(128)         not null default '',\n" +
 		"\t\"time_unit\"            smallint             not null default '2',\n" +
 		"\t\"heartbeat_time\"       TIMESTAMP WITH TIME ZONE not null default CURRENT_TIMESTAMP,\n" +
 		"\t\"create_time\"          TIMESTAMP WITH TIME ZONE not null default CURRENT_TIMESTAMP,\n" +
@@ -33,10 +49,10 @@ func (m *PostgreSqlDb) InitSql(tableName string) {
 		"\t\"del_flag\"             smallint                 not null default '2',\n" +
 		"\tconstraint \"PK_" + m.tableName + "\" primary key (\"id\")\n" +
 		"\t);\n" +
-		"\tCREATE INDEX \"idx_soc_raindrop_worker_hb_time\" on \"" + m.tableName + "\" (\n" +
+		"\tCREATE INDEX IF NOT EXISTS \"idx_" + m.tableName + "_hb_time\" on \"" + m.tableName + "\" (\n" +
 		"\t\"heartbeat_time\"\n" +
 		"\t);\n" +
-		"\tCREATE INDEX \"idx_soc_raindrop_worker_code\" on \"" + m.tableName + "\" (\n" +
+		"\tCREATE INDEX IF NOT EXISTS \"idx_" + m.tableName + "_code\" on \"" + m.tableName + "\" (\n" +
 		"\t\"code\"\n" +
 		"\t);\n"
 }
@@ -44,7 +60,7 @@ func (m *PostgreSqlDb) InitSql(tableName string) {
 // GetNowTime 获取数据库当前时间
 func (m *PostgreSqlDb) GetNowTime(ctx context.Context) (time.Time, error) {
 	var now time.Time
-	err := _pgDbPool.QueryRow(ctx, "SELECT NOW() as now;").Scan(&now)
+	err := m.client().QueryRow(ctx, "SELECT NOW() as now;").Scan(&now)
 
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseGetNowTimeFail.Error()+": "+err.Error(), err)
@@ -55,7 +71,7 @@ func (m *PostgreSqlDb) GetNowTime(ctx context.Context) (time.Time, error) {
 
 func (m *PostgreSqlDb) getDatabaseName(ctx context.Context) string {
 	var dbName string
-	err := _pgDbPool.QueryRow(ctx, "SELECT current_database();").Scan(&dbName)
+	err := m.client().QueryRow(ctx, "SELECT current_database();").Scan(&dbName)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error()+": "+err.Error(), err)
 		return dbName
@@ -65,11 +81,9 @@ func (m *PostgreSqlDb) getDatabaseName(ctx context.Context) string {
 
 // ExistTable 表是否存在
 func (m *PostgreSqlDb) ExistTable(ctx context.Context) (bool, error) {
-	// dbName := m.getDatabaseName(ctx)
-
 	var count int
-	_sql := "select count(*) from \"pg_tables\" where \"tablename\" = $1"
-	err := _pgDbPool.QueryRow(ctx, _sql, m.tableName).Scan(&count)
+	_sql := "select count(*) from \"pg_tables\" where \"schemaname\" = current_schema() and \"tablename\" = $1"
+	err := m.client().QueryRow(ctx, _sql, m.tableName).Scan(&count)
 
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
@@ -95,7 +109,7 @@ func (m *PostgreSqlDb) InitTableWorkers(ctx context.Context, beginId int64, endI
 
 	rowsSql := "INSERT INTO \"" + m.tableName + "\"(\"id\", \"heartbeat_time\") VALUES " + strings.Join(values, ",") + ";"
 
-	tx, err := _pgDbPool.Begin(ctx)
+	tx, err := m.client().Begin(ctx)
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
 		if tx != nil {
@@ -125,10 +139,10 @@ func (m *PostgreSqlDb) InitTableWorkers(ctx context.Context, beginId int64, endI
 func (m *PostgreSqlDb) GetBeforeWorker(ctx context.Context, code string) (*model.RaindropWorker, error) {
 	var worker model.RaindropWorker
 	s := m.preSelectSql + "AND \"code\" = $1 ORDER BY \"id\" asc LIMIT 1 ;"
-	err := _pgDbPool.QueryRow(ctx, s, code).Scan(&worker.Id, &worker.Code,
+	err := m.client().QueryRow(ctx, s, code).Scan(&worker.Id, &worker.Code,
 		&worker.TimeUnit, &worker.HeartbeatTime, &worker.CreateTime, &worker.UpdateTime, &worker.Version, &worker.DelFlag)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		log.Error(ctx, "find before worker fail: "+err.Error(), err)
@@ -142,21 +156,21 @@ func (m *PostgreSqlDb) GetBeforeWorker(ctx context.Context, code string) (*model
 func (m *PostgreSqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.Time) ([]model.RaindropWorker, error) {
 	workers := make([]model.RaindropWorker, 0)
 	s := m.preSelectSql + " AND \"heartbeat_time\" < $1 ORDER BY \"heartbeat_time\" ASC ;"
-	rows, err := _pgDbPool.Query(ctx, s, heartbeatTime)
+	rows, err := m.client().Query(ctx, s, heartbeatTime)
 	if err != nil {
 		log.Error(ctx, "query workers fail: "+err.Error(), err)
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var worker model.RaindropWorker
 		e := rows.Scan(&worker.Id, &worker.Code, &worker.TimeUnit, &worker.HeartbeatTime, &worker.CreateTime, &worker.UpdateTime, &worker.Version, &worker.DelFlag)
 		if e != nil {
-			log.Error(ctx, "query workers fail: "+err.Error(), e)
+			log.Error(ctx, "query workers fail: "+e.Error(), e)
 			return nil, e
 		}
 		workers = append(workers, worker)
 	}
-	rows.Close()
 
 	return workers, nil
 }
@@ -165,7 +179,7 @@ func (m *PostgreSqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.
 func (m *PostgreSqlDb) ActivateWorker(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error) {
 	sql := "UPDATE \"" + m.tableName + "\" SET \"code\" = $1, \"time_unit\" = $2, \"version\" = \"version\" + 1, \"heartbeat_time\" = $3, \"update_time\" = NOW() WHERE \"id\" = $4 AND \"version\" = $5 "
 
-	result, err := _pgDbPool.Exec(ctx, sql, code, timeUnit, time.Now(), id, version)
+	result, err := m.client().Exec(ctx, sql, code, timeUnit, time.Now(), id, version)
 	if err != nil {
 		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
 		return nil, err
@@ -197,24 +211,32 @@ func (m *PostgreSqlDb) ActivateWorker(ctx context.Context, id int64, code string
 
 // HeartbeatWorker 心跳
 func (m *PostgreSqlDb) HeartbeatWorker(ctx context.Context, worker *model.RaindropWorker) (*model.RaindropWorker, error) {
-	sql := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = $1, \"update_time\" = NOW() WHERE \"id\" = $2 AND \"version\" = $3 "
+	if worker == nil {
+		return nil, consts.ErrMsgWorkerLeaseLost
+	}
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = $1, \"update_time\" = NOW() WHERE \"id\" = $2 AND \"version\" = $3 "
+	now := time.Now()
 
-	result, err := _pgDbPool.Exec(ctx, sql, time.Now(), worker.Id, worker.Version)
+	result, err := m.client().Exec(ctx, sqlStr, now, worker.Id, worker.Version)
 	if err != nil {
 		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		return nil, err
 	}
 	count := result.RowsAffected()
 	if count != 1 {
 		log.Error(ctx, "heartbeat worker fail!!! id:"+strconv.FormatInt(worker.Id, 10)+" result: "+strconv.FormatInt(count, 10))
+		return nil, consts.ErrMsgWorkerLeaseLost
 	}
 
 	w, _ := m.GetWorkerById(ctx, worker.Id)
-
 	if w != nil {
 		return w, nil
 	}
-	worker.Version += 1
-	return worker, nil
+	updated := *worker
+	updated.Version += 1
+	updated.HeartbeatTime = now
+	updated.UpdateTime = now
+	return &updated, nil
 }
 
 // GetWorkerById 根据id获取worker
@@ -222,7 +244,7 @@ func (m *PostgreSqlDb) GetWorkerById(ctx context.Context, id int64) (*model.Rain
 	s := m.preSelectSql + " AND \"id\" = $1 "
 	var worker model.RaindropWorker
 
-	err := _pgDbPool.QueryRow(ctx, s, id).Scan(&worker.Id, &worker.Code, &worker.TimeUnit, &worker.HeartbeatTime,
+	err := m.client().QueryRow(ctx, s, id).Scan(&worker.Id, &worker.Code, &worker.TimeUnit, &worker.HeartbeatTime,
 		&worker.CreateTime, &worker.UpdateTime, &worker.Version, &worker.DelFlag)
 
 	if err != nil {

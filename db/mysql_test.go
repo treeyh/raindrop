@@ -1,0 +1,310 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/treeyh/raindrop/config"
+	"github.com/treeyh/raindrop/consts"
+	"github.com/treeyh/raindrop/logger"
+	"github.com/treeyh/raindrop/model"
+)
+
+type multiSQLRows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *multiSQLRows) Columns() []string { return r.cols }
+func (r *multiSQLRows) Close() error      { return nil }
+func (r *multiSQLRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestInitMySqlDbAndTableWorkers(t *testing.T) {
+	ctx := context.Background()
+	fakeDriverOnce.Do(func() {
+		sql.Register("raindrop_fake_mysql", fakeSQLDriver{})
+	})
+
+	prevMysql := _mysqlDb
+	prevDb := Db
+	prevLog := log
+	prevTable := tableName
+	t.Cleanup(func() {
+		if _mysqlDb != nil && _mysqlDb != prevMysql {
+			_ = _mysqlDb.Close()
+		}
+		_mysqlDb = prevMysql
+		Db = prevDb
+		log = prevLog
+		tableName = prevTable
+	})
+
+	silent := logger.New(silentWriter{}, logger.Error, false)
+
+	// 1. sql.Open 失败（未知驱动名）
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType: "unknown_driver_xyz",
+		DbUrl:  "dsn",
+	}, silent); err == nil {
+		t.Fatal("expected InitMySqlDb to fail for unknown driver")
+	}
+
+	// 2. Ping 失败
+	fakeBehaviorMu.Lock()
+	fakeBehavior = &fakeSQLBehavior{pingErr: errors.New("ping refused")}
+	fakeBehaviorMu.Unlock()
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "custom_mysql_tbl",
+	}, silent); err == nil {
+		t.Fatal("expected InitMySqlDb to fail when Ping returns error")
+	}
+
+	// 3. 成功连接并设置自定义表名
+	behavior := &fakeSQLBehavior{}
+	fakeBehaviorMu.Lock()
+	fakeBehavior = behavior
+	fakeBehaviorMu.Unlock()
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "custom_mysql_tbl",
+	}, silent); err != nil {
+		t.Fatalf("InitMySqlDb failed: %v", err)
+	}
+	if Db == nil || tableName != "custom_mysql_tbl" {
+		t.Fatalf("unexpected Db=%v tableName=%q", Db, tableName)
+	}
+
+	// 4. db.InitTableWorkers：ExistTable 报错
+	behavior.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		return nil, errors.New("information_schema error")
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err == nil {
+		t.Fatal("expected InitTableWorkers to propagate ExistTable error")
+	}
+
+	// 5. db.InitTableWorkers：表已存在直接跳过
+	behavior.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(1)}}}, nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("expected nil when table already exists, got %v", err)
+	}
+
+	// 6. db.InitTableWorkers：表不存在时创建并初始化，且错误透传
+	behavior.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(0)}}}, nil
+	}
+	behavior.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{rows: 1}, nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("expected InitTableWorkers to create and seed table, got %v", err)
+	}
+	if err := InitTableWorkers(ctx, 5, 1); err == nil {
+		t.Fatal("expected InitTableWorkers to fail when beginId > endId")
+	}
+}
+
+func TestMySqlDbCRUDPaths(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().Truncate(time.Second)
+
+	// GetNowTime：成功 & 失败
+	b := &fakeSQLBehavior{
+		queryFn: func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+			return &multiSQLRows{cols: []string{"now"}, rows: [][]driver.Value{{now}}}, nil
+		},
+	}
+	m := setupFakeMySqlDb(t, b)
+	gotNow, err := m.GetNowTime(ctx)
+	if err != nil || !gotNow.Equal(now) {
+		t.Fatalf("GetNowTime = (%v, %v), want (%v, nil)", gotNow, err, now)
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("now failed")
+	}
+	if _, err := m.GetNowTime(ctx); err == nil {
+		t.Fatal("expected GetNowTime error")
+	}
+
+	// InitTableWorkers：beginId > endId、Begin 失败、建表失败、插数据失败、成功提交
+	if err := m.InitTableWorkers(ctx, 5, 2); err == nil {
+		t.Fatal("expected error when beginId > endId")
+	}
+	b.beginErr = errors.New("begin fail")
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected error when Begin fails")
+	}
+	b.beginErr = nil
+
+	// 建表 Exec 失败并回滚
+	b.rolledBack = false
+	b.execFn = func(q string, _ []driver.NamedValue) (driver.Result, error) {
+		if strings.Contains(q, "CREATE TABLE") {
+			return nil, errors.New("ddl error")
+		}
+		return fakeSQLResult{rows: 1}, nil
+	}
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil || !b.rolledBack {
+		t.Fatalf("expected ddl error with rollback, err=%v rolledBack=%v", err, b.rolledBack)
+	}
+
+	// 插入 Exec 失败并回滚
+	b.rolledBack = false
+	b.execFn = func(q string, _ []driver.NamedValue) (driver.Result, error) {
+		if strings.Contains(q, "INSERT INTO") {
+			return nil, errors.New("insert error")
+		}
+		return fakeSQLResult{rows: 1}, nil
+	}
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil || !b.rolledBack {
+		t.Fatalf("expected insert error with rollback, err=%v rolledBack=%v", err, b.rolledBack)
+	}
+
+	// 成功提交
+	b.committed = false
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{rows: 1}, nil
+	}
+	if err := m.InitTableWorkers(ctx, 1, 3); err != nil || !b.committed {
+		t.Fatalf("expected commit success, err=%v committed=%v", err, b.committed)
+	}
+
+	// GetBeforeWorker：命中、无行、报错
+	workerCols := []string{"id", "code", "time_unit", "heartbeat_time", "create_time", "update_time", "version", "del_flag"}
+	rowVal := []driver.Value{int64(3), "node-1", int64(2), now, now, now, int64(4), int64(2)}
+
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &multiSQLRows{cols: workerCols, rows: [][]driver.Value{rowVal}}, nil
+	}
+	bw, err := m.GetBeforeWorker(ctx, "node-1")
+	if err != nil || bw == nil || bw.Id != 3 || bw.Version != 4 {
+		t.Fatalf("GetBeforeWorker = (%+v, %v), want id=3 ver=4", bw, err)
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &multiSQLRows{cols: workerCols}, nil
+	}
+	bw, err = m.GetBeforeWorker(ctx, "missing")
+	if err != nil || bw != nil {
+		t.Fatalf("GetBeforeWorker missing = (%+v, %v), want (nil, nil)", bw, err)
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("query before fail")
+	}
+	if _, err := m.GetBeforeWorker(ctx, "node-1"); err == nil {
+		t.Fatal("expected GetBeforeWorker DB error")
+	}
+
+	// QueryFreeWorkers：多行、查询报错、扫描类型不匹配报错
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &multiSQLRows{
+			cols: workerCols,
+			rows: [][]driver.Value{
+				{int64(1), "", int64(2), now, now, now, int64(1), int64(2)},
+				{int64(2), "", int64(2), now, now, now, int64(1), int64(2)},
+			},
+		}, nil
+	}
+	free, err := m.QueryFreeWorkers(ctx, now)
+	if err != nil || len(free) != 2 {
+		t.Fatalf("QueryFreeWorkers = (%d, %v), want 2", len(free), err)
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("query free fail")
+	}
+	if _, err := m.QueryFreeWorkers(ctx, now); err == nil {
+		t.Fatal("expected QueryFreeWorkers query error")
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &multiSQLRows{
+			cols: workerCols,
+			rows: [][]driver.Value{{"bad-int64", "", int64(2), now, now, now, int64(1), int64(2)}},
+		}, nil
+	}
+	if _, err := m.QueryFreeWorkers(ctx, now); err == nil {
+		t.Fatal("expected QueryFreeWorkers scan error")
+	}
+
+	// ActivateWorker：Exec 报错、RowsAffected 报错、count!=1、成功回查、成功但回查失败降级构造
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return nil, errors.New("activate exec fail")
+	}
+	if _, err := m.ActivateWorker(ctx, 1, "c", 2, 1); err == nil {
+		t.Fatal("expected ActivateWorker exec error")
+	}
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{err: errors.New("rows affected fail")}, nil
+	}
+	if _, err := m.ActivateWorker(ctx, 1, "c", 2, 1); err == nil {
+		t.Fatal("expected ActivateWorker RowsAffected error")
+	}
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{rows: 0}, nil
+	}
+	if aw, err := m.ActivateWorker(ctx, 1, "c", 2, 1); aw != nil || err != nil {
+		t.Fatalf("expected (nil, nil) on ActivateWorker CAS miss, got (%+v, %v)", aw, err)
+	}
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{rows: 1}, nil
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return &multiSQLRows{cols: workerCols, rows: [][]driver.Value{rowVal}}, nil
+	}
+	if aw, err := m.ActivateWorker(ctx, 3, "node-1", 2, 3); err != nil || aw == nil || aw.Id != 3 {
+		t.Fatalf("ActivateWorker success = (%+v, %v)", aw, err)
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("readback fail")
+	}
+	if aw, err := m.ActivateWorker(ctx, 3, "node-1", 2, 3); err == nil || aw == nil || aw.Version != 4 {
+		t.Fatalf("ActivateWorker readback fail = (%+v, %v), want fallback worker version=4 and error", aw, err)
+	}
+
+	// HeartbeatWorker：nil worker、RowsAffected 报错、成功但回查失败返回拷贝
+	if _, err := m.HeartbeatWorker(ctx, nil); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost for nil worker, got %v", err)
+	}
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{err: errors.New("ra err")}, nil
+	}
+	if _, err := m.HeartbeatWorker(ctx, &model.RaindropWorker{Id: 3, Version: 4}); err == nil {
+		t.Fatal("expected HeartbeatWorker RowsAffected error")
+	}
+	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
+		return fakeSQLResult{rows: 1}, nil
+	}
+	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
+		return nil, errors.New("readback fail")
+	}
+	orig := &model.RaindropWorker{Id: 3, Code: "node-1", Version: 4, DelFlag: 2}
+	hb, err := m.HeartbeatWorker(ctx, orig)
+	if err != nil || hb == nil || hb.Version != 5 || orig.Version != 4 {
+		t.Fatalf("HeartbeatWorker readback fallback = (%+v, %v), orig.Version=%d", hb, err, orig.Version)
+	}
+}

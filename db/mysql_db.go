@@ -137,16 +137,16 @@ func (m *MySqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.Time)
 		log.Error(ctx, "query workers fail: "+err.Error(), err)
 		return nil, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var worker model.RaindropWorker
 		e := rows.Scan(&worker.Id, &worker.Code, &worker.TimeUnit, &worker.HeartbeatTime, &worker.CreateTime, &worker.UpdateTime, &worker.Version, &worker.DelFlag)
 		if e != nil {
-			log.Error(ctx, "query workers fail: "+err.Error(), e)
+			log.Error(ctx, "query workers fail: "+e.Error(), e)
 			return nil, e
 		}
 		workers = append(workers, worker)
 	}
-	rows.Close()
 
 	return workers, nil
 }
@@ -190,27 +190,36 @@ func (m *MySqlDb) ActivateWorker(ctx context.Context, id int64, code string, tim
 
 // HeartbeatWorker 心跳
 func (m *MySqlDb) HeartbeatWorker(ctx context.Context, worker *model.RaindropWorker) (*model.RaindropWorker, error) {
-	sql := "UPDATE `" + m.tableName + "` SET `version` = `version` + 1, `heartbeat_time` = ? WHERE `id` = ? AND `version` = ? "
+	if worker == nil {
+		return nil, consts.ErrMsgWorkerLeaseLost
+	}
+	sqlStr := "UPDATE `" + m.tableName + "` SET `version` = `version` + 1, `heartbeat_time` = ? WHERE `id` = ? AND `version` = ? "
+	now := time.Now()
 
-	result, err := _mysqlDb.ExecContext(ctx, sql, time.Now(), worker.Id, worker.Version)
+	result, err := _mysqlDb.ExecContext(ctx, sqlStr, now, worker.Id, worker.Version)
 	if err != nil {
 		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		return nil, err
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
 		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		return nil, err
 	}
 	if count != 1 {
 		log.Error(ctx, "heartbeat worker fail!!! id:"+strconv.FormatInt(worker.Id, 10)+" result: "+strconv.FormatInt(count, 10))
+		return nil, consts.ErrMsgWorkerLeaseLost
 	}
 
 	w, _ := m.GetWorkerById(ctx, worker.Id)
-
 	if w != nil {
 		return w, nil
 	}
-	worker.Version += 1
-	return worker, nil
+	updated := *worker
+	updated.Version += 1
+	updated.HeartbeatTime = now
+	updated.UpdateTime = now
+	return &updated, nil
 }
 
 // GetWorkerById 根据id获取worker
