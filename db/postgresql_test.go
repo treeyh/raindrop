@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/treeyh/raindrop/config"
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/logger"
@@ -120,20 +121,27 @@ func TestInitPostgreSqlDbAcceptsPrefixedURL(t *testing.T) {
 		tableName = prevTable
 	})
 
+	rawURL := "postgres://user:pass@127.0.0.1:1/testdb?connect_timeout=1"
+	cfg, parseErr := pgxpool.ParseConfig(normalizePostgresURL(rawURL))
+	if parseErr != nil {
+		t.Fatalf("ParseConfig failed on normalized postgres:// URL: %v", parseErr)
+	}
+	cc := cfg.ConnConfig
+	if cc.User != "user" || cc.Password != "pass" || cc.Host != "127.0.0.1" || cc.Port != 1 || cc.Database != "testdb" {
+		t.Fatalf("unexpected parsed ConnConfig (possible duplicated postgres:// prefix): user=%q pass=%q host=%q port=%d db=%q",
+			cc.User, cc.Password, cc.Host, cc.Port, cc.Database)
+	}
+
+	_pgDbPool = nil
 	err := InitPostgreSqlDb(context.Background(), config.RainDropDbConfig{
 		DbType: consts.DbTypePostgreSQL,
-		DbUrl:  "postgres://user:pass@127.0.0.1:1/testdb?connect_timeout=1",
+		DbUrl:  rawURL,
 	}, logger.New(silentWriter{}, logger.Error, false))
 	if err == nil {
 		t.Fatal("expected connection error against closed port 1, got nil")
 	}
-	if _pgDbPool == nil {
-		t.Fatalf("expected pool config parsed despite ping failure, err=%v", err)
-	}
-	cc := _pgDbPool.Config().ConnConfig
-	if cc.User != "user" || cc.Password != "pass" || cc.Host != "127.0.0.1" || cc.Port != 1 || cc.Database != "testdb" {
-		t.Fatalf("unexpected parsed ConnConfig (possible duplicated postgres:// prefix): user=%q pass=%q host=%q port=%d db=%q",
-			cc.User, cc.Password, cc.Host, cc.Port, cc.Database)
+	if _pgDbPool != nil {
+		t.Fatal("expected _pgDbPool to stay nil (closed without leaking) when Ping fails")
 	}
 }
 
@@ -459,8 +467,8 @@ func TestPostgreSqlDbCRUDPaths(t *testing.T) {
 		t.Fatalf("ActivateWorker success = (%+v, %v)", aw, err)
 	}
 	client.queryRowFn = func(string) pgx.Row { return fakePgRow{err: errors.New("readback fail")} }
-	if aw, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); err == nil || aw == nil || aw.Version != 7 {
-		t.Fatalf("ActivateWorker fallback = (%+v, %v)", aw, err)
+	if aw, err := pg.ActivateWorker(ctx, 4, "pg-node", 2, 6); err != nil || aw == nil || aw.Version != 7 {
+		t.Fatalf("ActivateWorker fallback = (%+v, %v), want fallback worker version=7 and nil error", aw, err)
 	}
 
 	// HeartbeatWorker：nil worker & 成功但回查失败返回拷贝
@@ -613,6 +621,38 @@ func TestPostgreSqlReleaseWorker(t *testing.T) {
 		t.Fatal("expected PG ReleaseWorker error")
 	}
 }
+
+func TestPostgreSqlActivateWorkerDelFlagAndReadbackContract(t *testing.T) {
+	ctx := context.Background()
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+
+	var capturedSQL string
+	client := &dynamicPgClient{
+		execFn: func(s string) (pgconn.CommandTag, error) {
+			capturedSQL = s
+			return pgconn.NewCommandTag("UPDATE 1"), nil
+		},
+		queryRowFn: func(string) pgx.Row {
+			return fakePgRow{err: errors.New("transient readback error")}
+		},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	pg.InitSql("soc_raindrop_worker")
+
+	aw, err := pg.ActivateWorker(ctx, 4, "pg-node", int(consts.TimeUnitSecond), 6)
+	if !strings.Contains(capturedSQL, `"del_flag" = 2`) {
+		t.Fatalf("PG ActivateWorker SQL must enforce del_flag = 2, got: %s", capturedSQL)
+	}
+	if err != nil {
+		t.Fatalf("PG ActivateWorker should return nil error when UPDATE succeeded despite readback error, got %v", err)
+	}
+	if aw == nil || aw.Id != 4 || aw.Version != 7 {
+		t.Fatalf("expected fallback activated worker (id=4, version=7), got %+v", aw)
+	}
+}
+
 
 
 

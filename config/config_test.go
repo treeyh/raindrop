@@ -2,7 +2,9 @@ package config
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -333,6 +335,48 @@ func TestCheckConfigWorkerActivateRetryFields(t *testing.T) {
 		t.Fatalf("expected valid activate retry config to pass, got %v", err)
 	}
 }
+
+func TestCheckConfigTableNameValidation(t *testing.T) {
+	ctx := context.Background()
+
+	validNames := []string{"", "soc_raindrop_worker", "_custom_tbl_1", "WorkerTable99"}
+	for _, name := range validNames {
+		conf := baseValidConfig()
+		conf.DbConfig.TableName = name
+		if err := CheckConfig(ctx, &conf); err != nil {
+			t.Fatalf("expected valid TableName=%q to pass, got %v", name, err)
+		}
+	}
+
+	invalidNames := []string{
+		"123_starts_with_digit",
+		"table-with-dash",
+		"table with space",
+		"t; DROP TABLE users;--",
+		"tbl`inject",
+		`tbl"inject`,
+		strings.Repeat("a", 65),
+	}
+	for _, name := range invalidNames {
+		conf := baseValidConfig()
+		conf.DbConfig.TableName = name
+		if err := CheckConfig(ctx, &conf); err == nil {
+			t.Fatalf("expected invalid TableName=%q to be rejected, got nil", name)
+		}
+	}
+}
+
+func TestRainDropConfigEndBitsValueJsonTag(t *testing.T) {
+	raw := `{"endBitsLength":2,"endBitsValue":3}`
+	var conf RainDropConfig
+	if err := json.Unmarshal([]byte(raw), &conf); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
+	}
+	if conf.EndBitsLength != 2 || conf.EndBitsValue != 3 {
+		t.Fatalf("expected EndBitsLength=2 EndBitsValue=3, got length=%d value=%d", conf.EndBitsLength, conf.EndBitsValue)
+	}
+}
+
 
 
 

@@ -2,6 +2,7 @@ package utils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
@@ -38,26 +39,36 @@ func ToJsonIgnoreError(obj interface{}) string {
 	return string(bs)
 }
 
-// GetLocalIP 获取内网ip
-func GetLocalIP() (ip string, err error) {
+// GetLocalIP 获取本机非回环 IP（优先返回 IPv4，纯 IPv6 环境回退 IPv6，无可用地址时返回明确错误）
+func GetLocalIP() (string, error) {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		return
+		return "", err
 	}
+	return selectLocalIP(addrs)
+}
+
+func selectLocalIP(addrs []net.Addr) (string, error) {
+	var fallbackIPv6 string
 	for _, addr := range addrs {
 		ipAddr, ok := addr.(*net.IPNet)
 		if !ok {
 			continue
 		}
-		if ipAddr.IP.IsLoopback() {
+		if ipAddr.IP.IsLoopback() || !ipAddr.IP.IsGlobalUnicast() {
 			continue
 		}
-		if !ipAddr.IP.IsGlobalUnicast() {
-			continue
+		if ip4 := ipAddr.IP.To4(); ip4 != nil {
+			return ip4.String(), nil
 		}
-		return ipAddr.IP.String(), nil
+		if fallbackIPv6 == "" {
+			fallbackIPv6 = ipAddr.IP.String()
+		}
 	}
-	return
+	if fallbackIPv6 != "" {
+		return fallbackIPv6, nil
+	}
+	return "", errors.New("no non-loopback local IP address found")
 }
 
 func GetMacAddrs() (macAddrs []string) {

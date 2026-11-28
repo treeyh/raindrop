@@ -294,8 +294,8 @@ func TestMySqlDbCRUDPaths(t *testing.T) {
 	b.queryFn = func(_ string, _ []driver.NamedValue) (driver.Rows, error) {
 		return nil, errors.New("readback fail")
 	}
-	if aw, err := m.ActivateWorker(ctx, 3, "node-1", 2, 3); err == nil || aw == nil || aw.Version != 4 {
-		t.Fatalf("ActivateWorker readback fail = (%+v, %v), want fallback worker version=4 and error", aw, err)
+	if aw, err := m.ActivateWorker(ctx, 3, "node-1", 2, 3); err != nil || aw == nil || aw.Version != 4 {
+		t.Fatalf("ActivateWorker readback fail = (%+v, %v), want fallback worker version=4 and nil error", aw, err)
 	}
 
 	// HeartbeatWorker：nil worker、RowsAffected 报错、成功但回查失败返回拷贝
@@ -437,5 +437,121 @@ func TestMySqlReleaseWorkerAndDbClose(t *testing.T) {
 		t.Fatalf("second db.Close should be idempotent, got %v", err)
 	}
 }
+
+func TestInitDbTableNameValidationResetAndPoolCleanup(t *testing.T) {
+	ctx := context.Background()
+	fakeDriverOnce.Do(func() {
+		sql.Register("raindrop_fake_mysql", fakeSQLDriver{})
+	})
+
+	prevMysql := _mysqlDb
+	prevPg := _pgDbPool
+	prevDb := Db
+	prevLog := log
+	prevTable := tableName
+	t.Cleanup(func() {
+		_ = Close()
+		_mysqlDb = prevMysql
+		_pgDbPool = prevPg
+		Db = prevDb
+		log = prevLog
+		tableName = prevTable
+	})
+	_mysqlDb = nil
+	_pgDbPool = nil
+
+	silent := logger.New(silentWriter{}, logger.Error, false)
+
+	// 1. 非法 TableName 必须被 InitMySqlDb 与 InitPostgreSqlDb 直接拒绝
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "bad; DROP TABLE users",
+	}, silent); err == nil {
+		t.Fatal("expected InitMySqlDb to reject invalid TableName")
+	}
+	if err := InitPostgreSqlDb(ctx, config.RainDropDbConfig{
+		DbType:    consts.DbTypePostgreSQL,
+		DbUrl:     "postgres://u:p@127.0.0.1:1/db",
+		TableName: "bad; DROP TABLE users",
+	}, silent); err == nil {
+		t.Fatal("expected InitPostgreSqlDb to reject invalid TableName")
+	}
+
+	// 2. Ping 失败时不得将损坏/未关的连接池残留到全局 _mysqlDb
+	fakeBehaviorMu.Lock()
+	fakeBehavior = &fakeSQLBehavior{pingErr: errors.New("ping fail")}
+	fakeBehaviorMu.Unlock()
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "custom_tbl_a",
+	}, silent); err == nil {
+		t.Fatal("expected InitMySqlDb ping failure")
+	}
+	if _mysqlDb != nil {
+		t.Fatal("expected _mysqlDb to stay nil (and failed pool closed) when Ping fails")
+	}
+
+	// 3. 首次使用自定义表名成功初始化 -> 再次使用空 TableName 重新初始化时：
+	//    (a) 旧连接池 pool1 必须被关闭
+	//    (b) tableName 必须重置回默认 "soc_raindrop_worker"（不得残留 "custom_tbl_a"）
+	fakeBehaviorMu.Lock()
+	fakeBehavior = &fakeSQLBehavior{}
+	fakeBehaviorMu.Unlock()
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "custom_tbl_a",
+	}, silent); err != nil {
+		t.Fatalf("first InitMySqlDb failed: %v", err)
+	}
+	pool1 := _mysqlDb
+	if tableName != "custom_tbl_a" {
+		t.Fatalf("expected tableName=custom_tbl_a, got %q", tableName)
+	}
+
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "",
+	}, silent); err != nil {
+		t.Fatalf("second InitMySqlDb with default tableName failed: %v", err)
+	}
+	if tableName != "soc_raindrop_worker" {
+		t.Fatalf("expected tableName reset to default soc_raindrop_worker, got stale %q", tableName)
+	}
+	if err := pool1.Ping(); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected old pool1 closed on re-init, got ping err=%v", err)
+	}
+}
+
+func TestMySqlActivateWorkerDelFlagAndReadbackContract(t *testing.T) {
+	ctx := context.Background()
+	var capturedSQL string
+	b := &fakeSQLBehavior{
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			capturedSQL = q
+			return fakeSQLResult{rows: 1}, nil
+		},
+		queryFn: func(string, []driver.NamedValue) (driver.Rows, error) {
+			return nil, errors.New("transient readback error")
+		},
+	}
+	m := setupFakeMySqlDb(t, b)
+
+	aw, err := m.ActivateWorker(ctx, 3, "node-1", int(consts.TimeUnitSecond), 4)
+	if !strings.Contains(capturedSQL, "`del_flag` = 2") {
+		t.Fatalf("ActivateWorker SQL must enforce del_flag = 2, got: %s", capturedSQL)
+	}
+	if err != nil {
+		t.Fatalf("ActivateWorker should return nil error when UPDATE succeeded despite readback error, got %v", err)
+	}
+	if aw == nil || aw.Id != 3 || aw.Version != 5 {
+		t.Fatalf("expected fallback activated worker (id=3, version=5), got %+v", aw)
+	}
+}
+
+
 
 

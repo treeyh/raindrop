@@ -3,6 +3,7 @@ package raindrop
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +18,15 @@ import (
 
 var (
 	log logger.ILogger
+
+	dsnPasswordPattern = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
 )
 
 // Init 初始化
 func Init(ctx context.Context, conf config.RainDropConfig) {
 
 	initLogger(ctx, &conf)
-	log.Info(ctx, "raindrop init. config: "+utils.ToJsonIgnoreError(conf))
+	log.Info(ctx, "raindrop init. config: "+utils.ToJsonIgnoreError(sanitizeConfigForLog(conf)))
 
 	err := config.CheckConfig(ctx, &conf)
 	if err != nil {
@@ -82,6 +85,36 @@ func initLogger(ctx context.Context, conf *config.RainDropConfig) {
 		log = logger.New(&logger.DefaultWriter{}, logger.Info, true)
 		conf.Logger = log
 	}
+}
+
+func sanitizeConfigForLog(conf config.RainDropConfig) config.RainDropConfig {
+	conf.DbConfig.DbUrl = maskDbUrl(conf.DbConfig.DbUrl)
+	conf.Logger = nil
+	return conf
+}
+
+func maskDbUrl(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	prefix := ""
+	rest := s
+	if schemeIdx := strings.Index(s, "://"); schemeIdx >= 0 {
+		prefix = s[:schemeIdx+3]
+		rest = s[schemeIdx+3:]
+	}
+	authority := rest
+	if qIdx := strings.Index(rest, "?"); qIdx >= 0 {
+		authority = rest[:qIdx]
+	}
+	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
+		userInfo := rest[:atIdx]
+		if colonIdx := strings.Index(userInfo, ":"); colonIdx >= 0 {
+			rest = userInfo[:colonIdx+1] + "******" + rest[atIdx:]
+		}
+	}
+	return dsnPasswordPattern.ReplaceAllString(prefix+rest, "${1}******")
 }
 
 // initDb 初始化数据库

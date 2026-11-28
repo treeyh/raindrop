@@ -123,12 +123,10 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 	workerLeaseValid.Store(true)
 	stopBackgroundTasks()
 
-	if v := ctx.Value(consts.ProjectName); v != nil {
+	if s, ok := ctx.Value(consts.ProjectName).(string); ok && s == consts.SkipHeartbeat {
 		// 支持单元测试，跳过启动心跳线程
-		if consts.SkipHeartbeat == v.(string) {
-			workerLeaseDeadline.Store(0)
-			return nil
-		}
+		workerLeaseDeadline.Store(0)
+		return nil
 	}
 
 	workerLeaseDeadline.Store(time.Now().Add(workerLeaseDuration).UnixNano())

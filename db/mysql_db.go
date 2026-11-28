@@ -161,36 +161,37 @@ func (m *MySqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.Time)
 
 // ActivateWorker 激活启用worker
 func (m *MySqlDb) ActivateWorker(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error) {
-	sql := "UPDATE `" + m.tableName + "` SET `code` = ?, `time_unit` = ?, `version` = `version` + 1, `heartbeat_time` = ? WHERE `id` = ? AND `version` = ? "
+	sqlStr := "UPDATE `" + m.tableName + "` SET `code` = ?, `time_unit` = ?, `version` = `version` + 1, `heartbeat_time` = ? WHERE `id` = ? AND `version` = ? AND `del_flag` = 2 "
+	now := time.Now()
 
-	result, err := _mysqlDb.ExecContext(ctx, sql, code, timeUnit, time.Now(), id, version)
+	result, err := _mysqlDb.ExecContext(ctx, sqlStr, code, timeUnit, now, id, version)
 	if err != nil {
-		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		log.Error(ctx, "activate worker fail: "+err.Error(), err)
 		return nil, err
 	}
 	count, err := result.RowsAffected()
 	if err != nil {
-		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		log.Error(ctx, "activate worker fail: "+err.Error(), err)
 		return nil, err
 	}
 	if count != 1 {
-		log.Error(ctx, "heartbeat worker fail!!! count: "+strconv.FormatInt(count, 10))
-		return nil, err
+		log.Error(ctx, "activate worker fail, rows affected: "+strconv.FormatInt(count, 10))
+		return nil, nil
 	}
 
 	worker, err := m.GetWorkerById(ctx, id)
 	if err != nil {
-		log.Error(ctx, err.Error(), err)
+		log.Error(ctx, "activate worker readback fail: "+err.Error(), err)
 		return &model.RaindropWorker{
 			Id:            id,
 			Code:          code,
 			TimeUnit:      consts.TimeUnit(timeUnit),
-			HeartbeatTime: time.Now(),
-			CreateTime:    time.Now(),
-			UpdateTime:    time.Now(),
+			HeartbeatTime: now,
+			CreateTime:    now,
+			UpdateTime:    now,
 			Version:       version + 1,
 			DelFlag:       2,
-		}, err
+		}, nil
 	}
 
 	return worker, nil

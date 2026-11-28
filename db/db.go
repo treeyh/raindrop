@@ -14,6 +14,8 @@ import (
 	"github.com/treeyh/raindrop/model"
 )
 
+const defaultTableName = "soc_raindrop_worker"
+
 var (
 	Db IDb
 
@@ -25,7 +27,7 @@ var (
 
 	log logger.ILogger
 
-	tableName = "soc_raindrop_worker"
+	tableName = defaultTableName
 )
 
 type IDb interface {
@@ -60,30 +62,44 @@ type IDb interface {
 	GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error)
 }
 
+func resolveTableName(name string) (string, error) {
+	if err := config.ValidateTableName(name); err != nil {
+		return "", err
+	}
+	if name == "" {
+		return defaultTableName, nil
+	}
+	return name, nil
+}
+
 // InitMySqlDb 初始化MySql
 func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
 	log = l
 
-	if dbConfig.TableName != "" {
-		tableName = dbConfig.TableName
+	targetTable, err := resolveTableName(dbConfig.TableName)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
-	var err error
-	_mysqlDb, err = sql.Open(dbConfig.DbType, dbConfig.DbUrl)
+	newDb, err := sql.Open(dbConfig.DbType, dbConfig.DbUrl)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	_mysqlDb.SetMaxOpenConns(consts.DbMaxOpenConns)
-	_mysqlDb.SetMaxIdleConns(consts.DbMaxIdleConns)
+	newDb.SetMaxOpenConns(consts.DbMaxOpenConns)
+	newDb.SetMaxIdleConns(consts.DbMaxIdleConns)
 
-	err = _mysqlDb.Ping()
-	if err != nil {
+	if err = newDb.Ping(); err != nil {
+		_ = newDb.Close()
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
+	_ = Close()
+	_mysqlDb = newDb
+	tableName = targetTable
 	Db = &MySqlDb{}
 	Db.InitSql(tableName)
 	return nil
@@ -93,24 +109,28 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
 	log = l
 
-	if dbConfig.TableName != "" {
-		tableName = dbConfig.TableName
+	targetTable, err := resolveTableName(dbConfig.TableName)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
-	var err error
 	dbUrl := normalizePostgresURL(dbConfig.DbUrl)
-	_pgDbPool, err = pgxpool.New(ctx, dbUrl)
+	newPool, err := pgxpool.New(ctx, dbUrl)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	err = _pgDbPool.Ping(ctx)
-	if err != nil {
+	if err = newPool.Ping(ctx); err != nil {
+		newPool.Close()
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
+	_ = Close()
+	_pgDbPool = newPool
+	tableName = targetTable
 	Db = &PostgreSqlDb{}
 	Db.InitSql(tableName)
 	return nil

@@ -3,12 +3,26 @@ package config
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/logger"
 )
+
+var validTableNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)
+
+// ValidateTableName 校验自定义表名是否为合法 SQL 标识符（空值表示使用默认表名）
+func ValidateTableName(tableName string) error {
+	if tableName == "" {
+		return nil
+	}
+	if !validTableNamePattern.MatchString(tableName) {
+		return errors.New("invalid TableName: must match ^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+	}
+	return nil
+}
 
 type RainDropDbConfig struct {
 	// DbType 数据库类型，mysql、postgresql
@@ -130,7 +144,7 @@ type RainDropConfig struct {
 	EndBitsLength int `json:"endBitsLength"`
 
 	// EndBitsValue 可选预留位的值，默认： `0`
-	EndBitsValue int `json:"endBitValue"`
+	EndBitsValue int `json:"endBitsValue"`
 
 	// WorkerActivateTimeout 启动获取空闲 worker 时的最大等待重试时长；<= 0 表示不额外配置超时（若 ctx 带 deadline 则按 ctx 截止时间重试）
 	WorkerActivateTimeout time.Duration `json:"workerActivateTimeout"`
@@ -157,6 +171,10 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 		return errors.New("unsupported DbType: " + conf.DbConfig.DbType)
 	}
 	conf.DbConfig.DbType = dbType
+
+	if err := ValidateTableName(conf.DbConfig.TableName); err != nil {
+		return err
+	}
 
 	if conf.ServicePort < 0 || conf.ServicePort > 65535 {
 		return errors.New("ServicePort range between 0 and 65535")

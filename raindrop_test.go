@@ -327,5 +327,112 @@ func TestRaindropClose(t *testing.T) {
 	}
 }
 
+type captureLogWriter struct {
+	lines []string
+}
+
+func (w *captureLogWriter) Printf(_ context.Context, msg string, _ ...interface{}) {
+	w.lines = append(w.lines, msg)
+}
+
+func TestInitMasksDbPasswordInLogs(t *testing.T) {
+	secrets := []struct {
+		name   string
+		dbType string
+		url    string
+		secret string
+	}{
+		{
+			name:   "mysql dsn",
+			dbType: consts.DbTypeMySql,
+			url:    "dev_user:MySuperSecret123!@tcp(127.0.0.1:1)/testdb?timeout=50ms",
+			secret: "MySuperSecret123!",
+		},
+		{
+			name:   "postgres uri",
+			dbType: consts.DbTypePostgreSQL,
+			url:    "postgres://pg_user:PgSecret@Pass!@127.0.0.1:1/testdb?connect_timeout=1",
+			secret: "PgSecret@Pass!",
+		},
+		{
+			name:   "postgres libpq key-value",
+			dbType: consts.DbTypePostgreSQL,
+			url:    "host=127.0.0.1 port=1 user=pg_user password=LibpqSecret99 dbname=testdb connect_timeout=1",
+			secret: "LibpqSecret99",
+		},
+	}
+
+	for _, tc := range secrets {
+		t.Run(tc.name, func(t *testing.T) {
+			cw := &captureLogWriter{}
+			conf := baseRaindropConf()
+			conf.Logger = logger.New(cw, logger.Info, false)
+			conf.DbConfig.DbType = tc.dbType
+			conf.DbConfig.DbUrl = tc.url
+
+			func() {
+				defer func() { _ = recover() }()
+				Init(context.Background(), conf)
+			}()
+
+			if len(cw.lines) == 0 {
+				t.Fatal("expected init info log written")
+			}
+			for _, line := range cw.lines {
+				if strings.Contains(line, tc.secret) {
+					t.Fatalf("init log leaked plaintext DB password %q in line: %s", tc.secret, line)
+				}
+			}
+			if !strings.Contains(cw.lines[0], "******") {
+				t.Fatalf("expected masked password placeholder in init log, got: %s", cw.lines[0])
+			}
+		})
+	}
+}
+
+func TestMaskDbUrl(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty",
+			in:   "  ",
+			want: "",
+		},
+		{
+			name: "mysql without tcp wrapper",
+			in:   "root:s3cr3t@(127.0.0.1:3306)/test?charset=utf8mb4",
+			want: "root:******@(127.0.0.1:3306)/test?charset=utf8mb4",
+		},
+		{
+			name: "postgres without password",
+			in:   "postgres://readonly@127.0.0.1:5432/testdb",
+			want: "postgres://readonly@127.0.0.1:5432/testdb",
+		},
+		{
+			name: "libpq quoted password with spaces",
+			in:   "host=127.0.0.1 user=proot password='my secret pass' dbname=test",
+			want: "host=127.0.0.1 user=proot password=****** dbname=test",
+		},
+		{
+			name: "query parameter password",
+			in:   "postgres://user@127.0.0.1:5432/db?password=qsecret&sslmode=disable",
+			want: "postgres://user@127.0.0.1:5432/db?password=******&sslmode=disable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskDbUrl(tc.in); got != tc.want {
+				t.Fatalf("maskDbUrl(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+
+
 
 

@@ -200,33 +200,34 @@ func (m *PostgreSqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.
 
 // ActivateWorker 激活启用worker
 func (m *PostgreSqlDb) ActivateWorker(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error) {
-	sql := "UPDATE \"" + m.tableName + "\" SET \"code\" = $1, \"time_unit\" = $2, \"version\" = \"version\" + 1, \"heartbeat_time\" = $3, \"update_time\" = NOW() WHERE \"id\" = $4 AND \"version\" = $5 "
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"code\" = $1, \"time_unit\" = $2, \"version\" = \"version\" + 1, \"heartbeat_time\" = $3, \"update_time\" = NOW() WHERE \"id\" = $4 AND \"version\" = $5 AND \"del_flag\" = 2 "
+	now := time.Now()
 
-	result, err := m.client().Exec(ctx, sql, code, timeUnit, time.Now(), id, version)
+	result, err := m.client().Exec(ctx, sqlStr, code, timeUnit, now, id, version)
 	if err != nil {
-		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
+		log.Error(ctx, "activate worker fail: "+err.Error(), err)
 		return nil, err
 	}
 	count := result.RowsAffected()
 
 	if count != 1 {
-		log.Error(ctx, "heartbeat worker fail!!! count: "+strconv.FormatInt(count, 10))
-		return nil, err
+		log.Error(ctx, "activate worker fail, rows affected: "+strconv.FormatInt(count, 10))
+		return nil, nil
 	}
 
 	worker, err := m.GetWorkerById(ctx, id)
 	if err != nil {
-		log.Error(ctx, err.Error(), err)
+		log.Error(ctx, "activate worker readback fail: "+err.Error(), err)
 		return &model.RaindropWorker{
 			Id:            id,
 			Code:          code,
 			TimeUnit:      consts.TimeUnit(timeUnit),
-			HeartbeatTime: time.Now(),
-			CreateTime:    time.Now(),
-			UpdateTime:    time.Now(),
+			HeartbeatTime: now,
+			CreateTime:    now,
+			UpdateTime:    now,
 			Version:       version + 1,
 			DelFlag:       2,
-		}, err
+		}, nil
 	}
 
 	return worker, nil

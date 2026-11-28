@@ -1421,6 +1421,27 @@ func TestWorkerCloseGracefulReleaseAndReuse(t *testing.T) {
 	}
 }
 
+func TestInitWithNonStringProjectNameContextValueDoesNotPanic(t *testing.T) {
+	prevDb := db.Db
+	db.Db = &stubDb{worker: &model.RaindropWorker{Id: 14, Version: 1, DelFlag: 2}}
+	t.Cleanup(func() {
+		stopBackgroundTasks()
+		db.Db = prevDb
+	})
+
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), consts.ProjectName, 12345))
+	defer cancel()
+
+	conf := newTestConfig()
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init with non-string context value failed: %v", err)
+	}
+	if got := GetWorkerId(ctx); got != 14 {
+		t.Fatalf("expected workerId=14, got %d", got)
+	}
+}
+
+
 
 
 
