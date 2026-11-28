@@ -130,16 +130,5 @@ func normalizePostgresURL(raw string) string {
 }
 
 func InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
-	exist, err := Db.ExistTable(ctx)
-	if err != nil {
-		return err
-	}
-	if exist {
-		return nil
-	}
-	err = Db.InitTableWorkers(ctx, beginId, endId)
-	if err != nil {
-		return err
-	}
-	return err
+	return Db.InitTableWorkers(ctx, beginId, endId)
 }

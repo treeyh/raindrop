@@ -69,7 +69,7 @@ func (m *MySqlDb) ExistTable(ctx context.Context) (bool, error) {
 	return count == 1, nil
 }
 
-// InitTableWorkers 初始化数据
+// InitTableWorkers 初始化表与数据（幂等，支持多副本并发冷启动及空表自愈）
 func (m *MySqlDb) InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
 	if beginId > endId {
 		err := errors.New("endId must be greater than beginId")
@@ -77,38 +77,46 @@ func (m *MySqlDb) InitTableWorkers(ctx context.Context, beginId int64, endId int
 		return err
 	}
 
-	values := make([]string, 0)
+	exist, err := m.ExistTable(ctx)
+	if err != nil {
+		return err
+	}
+	if exist {
+		count, err := m.countWorkersInRange(ctx, beginId, endId)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			return nil
+		}
+	} else {
+		if _, err = _mysqlDb.ExecContext(ctx, m.createTableSql); err != nil {
+			log.Error(ctx, err.Error(), err)
+			return err
+		}
+	}
 
+	values := make([]string, 0, endId-beginId+1)
 	for i := beginId; i <= endId; i++ {
 		values = append(values, "("+strconv.FormatInt(i, 10)+", '2023-01-01 00:00:00')")
 	}
 
-	rowsSql := "INSERT INTO " + m.tableName + "(`id`, `heartbeat_time`) VALUES " + strings.Join(values, ",") + ";"
-
-	tx, err := _mysqlDb.Begin()
-	if err != nil {
+	rowsSql := "INSERT IGNORE INTO `" + m.tableName + "` (`id`, `heartbeat_time`) VALUES " + strings.Join(values, ",") + ";"
+	if _, err = _mysqlDb.ExecContext(ctx, rowsSql); err != nil {
 		log.Error(ctx, err.Error(), err)
-		if tx != nil {
-			tx.Rollback()
-		}
 		return err
 	}
+	return nil
+}
 
-	_, err = tx.ExecContext(ctx, m.createTableSql)
-	if err != nil {
+func (m *MySqlDb) countWorkersInRange(ctx context.Context, beginId int64, endId int64) (int64, error) {
+	var count int64
+	s := "SELECT count(*) FROM `" + m.tableName + "` WHERE `del_flag` = 2 AND `id` >= ? AND `id` <= ?"
+	if err := _mysqlDb.QueryRowContext(ctx, s, beginId, endId).Scan(&count); err != nil {
 		log.Error(ctx, err.Error(), err)
-		tx.Rollback()
-		return err
+		return 0, err
 	}
-
-	_, err = tx.ExecContext(ctx, rowsSql)
-	if err != nil {
-		log.Error(ctx, err.Error(), err)
-		tx.Rollback()
-		return err
-	}
-	err = tx.Commit()
-	return err
+	return count, nil
 }
 
 // GetBeforeWorker 找到该节点之前的worker

@@ -166,8 +166,20 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 		return err
 	}
 
-	if time.Now().Unix() < conf.StartTimeStamp.Unix() {
+	if conf.StartTimeStamp.IsZero() {
 		return consts.ErrMsgStartTimeStampError
+	}
+
+	now := time.Now()
+	if now.Before(conf.StartTimeStamp) {
+		return consts.ErrMsgStartTimeStampError
+	}
+
+	nowSeq := conf.TimeUnit.FromUnixMilli(now.UnixMilli())
+	startSeq := conf.TimeUnit.FromUnixMilli(conf.StartTimeStamp.UnixMilli())
+	maxTimeStamp := (int64(1) << conf.TimeStampLength) - 1
+	if delta := nowSeq - startSeq; delta < 0 || delta > maxTimeStamp {
+		return consts.ErrMsgTimeStampOutOfRangeError
 	}
 
 	if conf.TimeBackBitValue != 0 && conf.TimeBackBitValue != 1 {

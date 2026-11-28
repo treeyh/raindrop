@@ -60,7 +60,9 @@ var (
 
 	// maxIdSeq 最大的id序列值
 	maxIdSeq int64
-	// startTime 开始计算时间戳，毫秒
+	// maxTimeStamp 时间戳位允许的最大差值 (1<<TimeStampLength)-1
+	maxTimeStamp int64
+	// startTime 开始计算时间戳，换算到目标时间单位
 	startTime int64
 
 	// nowTimeSeq 当前时间流水，当前时刻毫秒 - startTime,换算时间单位取整
@@ -179,19 +181,15 @@ func currentTimeSeq(ctx context.Context) int64 {
 
 // calcTimestamp 计算时间戳
 func calcTimestamp(ctx context.Context, timestampMilli int64, timeUnit consts.TimeUnit) int64 {
-	st := timestampMilli
+	return timeUnit.FromUnixMilli(timestampMilli)
+}
 
-	switch timeUnit {
-	case consts.TimeUnitSecond:
-		st = st / 1000
-	case consts.TimeUnitMinute:
-		st = st / (1000 * 60)
-	case consts.TimeUnitHour:
-		st = st / (1000 * 60 * 60)
-	case consts.TimeUnitDay:
-		st = st / (1000 * 60 * 60 * 24)
+func calcTimeDelta(timestamp int64) (int64, error) {
+	delta := timestamp - startTime
+	if delta < 0 || delta > maxTimeStamp {
+		return 0, consts.ErrMsgTimeStampOutOfRangeError
 	}
-	return st
+	return delta, nil
 }
 
 // initParams 初始化参数
@@ -210,6 +208,7 @@ func initParams(ctx context.Context, conf config.RainDropConfig) {
 	endBitsValue = int64(conf.EndBitsValue)
 
 	startTime = calcTimestamp(ctx, conf.StartTimeStamp.UnixMilli(), conf.TimeUnit)
+	maxTimeStamp = (int64(1) << conf.TimeStampLength) - 1
 
 	seqLength := consts.IdBitLength - conf.TimeStampLength - conf.WorkIdLength - consts.TimeBackBitLength - conf.EndBitsLength
 
@@ -331,27 +330,39 @@ func NewId(ctx context.Context) (int64, error) {
 
 	timeBackValue := timeBackBitValue.Load()
 	timestamp := currentTimeSeq(ctx)
+	delta, err := calcTimeDelta(timestamp)
+	if err != nil {
+		log.Error(ctx, fmt.Sprintf("timestamp out of range: timeUnit:%d, timestamp:%d, startTime:%d, maxTimeStamp:%d",
+			int(timeUnit), timestamp, startTime, maxTimeStamp), err)
+		return 0, err
+	}
 	lastTimeSeq := newIdLastTimeSeq.Load()
 
 	var seq int64
 	if lastTimeSeq == timestamp {
 		// 时间戳未发生变化，需要增加newIdSeq
-		seq = newIdSeq.Add(1)
-		if seq > maxIdSeq {
+		nextSeq := newIdSeq.Load() + 1
+		if nextSeq > maxIdSeq {
 			// 超过了序列最大值
-			var err error
-			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, "", seq)
+			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, "", nextSeq)
 			if err != nil {
 				return 0, err
 			}
+			delta, err = calcTimeDelta(timestamp)
+			if err != nil {
+				log.Error(ctx, fmt.Sprintf("timestamp out of range after wait: timeUnit:%d, timestamp:%d, startTime:%d, maxTimeStamp:%d",
+					int(timeUnit), timestamp, startTime, maxTimeStamp), err)
+				return 0, err
+			}
 			seq = 0
-			newIdSeq.Store(0)
+		} else {
+			seq = nextSeq
 		}
 	} else {
 		seq = 0
-		newIdSeq.Store(0)
 	}
 
+	newIdSeq.Store(seq)
 	if lastTimeSeq > timestamp {
 		log.Error(ctx, fmt.Sprintf("timeUnit:%d, lastTimeSeq: %d, timestamp: %d ", int(timeUnit), lastTimeSeq, timestamp),
 			consts.ErrMsgServerClockBackwardsError)
@@ -363,7 +374,7 @@ func NewId(ctx context.Context) (int64, error) {
 		newIdLastTimeSeq.Store(timestamp)
 	}
 
-	return ((timestamp - startTime) << timeStampShift) |
+	return (delta << timeStampShift) |
 		(workerId << workerIdShift) |
 		(timeBackValue << timeBackShift) |
 		(seq << seqShift) |
@@ -380,28 +391,39 @@ func NewIdByCode(ctx context.Context, code string) (int64, error) {
 
 	timeBackValue := st.timeBackValue
 	timestamp := currentTimeSeq(ctx)
+	delta, err := calcTimeDelta(timestamp)
+	if err != nil {
+		log.Error(ctx, fmt.Sprintf("code:%s timestamp out of range: timeUnit:%d, timestamp:%d, startTime:%d, maxTimeStamp:%d",
+			code, int(timeUnit), timestamp, startTime, maxTimeStamp), err)
+		return 0, err
+	}
 	lastTimeSeq := st.lastTimeSeq
 
 	var seq int64
 	if lastTimeSeq == timestamp {
 		// 时间戳未发生变化，需要增加seq
-		st.seq++
-		seq = st.seq
-		if seq > maxIdSeq {
+		nextSeq := st.seq + 1
+		if nextSeq > maxIdSeq {
 			// 超过了序列最大值
-			var err error
-			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, code, seq)
+			timestamp, err = waitNextTimeSeq(ctx, lastTimeSeq, code, nextSeq)
 			if err != nil {
 				return 0, err
 			}
+			delta, err = calcTimeDelta(timestamp)
+			if err != nil {
+				log.Error(ctx, fmt.Sprintf("code:%s timestamp out of range after wait: timeUnit:%d, timestamp:%d, startTime:%d, maxTimeStamp:%d",
+					code, int(timeUnit), timestamp, startTime, maxTimeStamp), err)
+				return 0, err
+			}
 			seq = 0
-			st.seq = 0
+		} else {
+			seq = nextSeq
 		}
 	} else {
 		seq = 0
-		st.seq = 0
 	}
 
+	st.seq = seq
 	if lastTimeSeq > timestamp {
 		log.Error(ctx, fmt.Sprintf("timeUnit:%d, lastTimeSeq: %d, timestamp: %d ", int(timeUnit), lastTimeSeq, timestamp),
 			consts.ErrMsgServerClockBackwardsError)
@@ -413,7 +435,7 @@ func NewIdByCode(ctx context.Context, code string) (int64, error) {
 		st.lastTimeSeq = timestamp
 	}
 
-	return ((timestamp - startTime) << timeStampShift) |
+	return (delta << timeStampShift) |
 		(workerId << workerIdShift) |
 		(timeBackValue << timeBackShift) |
 		(seq << seqShift) |

@@ -219,6 +219,13 @@ func (r fakeScalarRow) Scan(dest ...any) error {
 		*d = r.val.(string)
 	case *int:
 		*d = r.val.(int)
+	case *int64:
+		switch v := r.val.(type) {
+		case int64:
+			*d = v
+		case int:
+			*d = int64(v)
+		}
 	}
 	return nil
 }
@@ -344,46 +351,65 @@ func TestPostgreSqlDbCRUDPaths(t *testing.T) {
 		t.Fatal("expected ExistTable error")
 	}
 
-	// InitTableWorkers：beginId > endId、Begin 失败（带非 nil tx 回滚）、DDL 失败、Insert 失败、成功提交
+	// InitTableWorkers：beginId > endId、ExistTable 失败、countWorkersInRange 失败、DDL 普通报错、DDL 并发冲突但二次 ExistTable=false、Insert 失败、成功
 	if err := pg.InitTableWorkers(ctx, 5, 1); err == nil {
 		t.Fatal("expected error when beginId > endId")
 	}
-	errTx := &fakePgTx{}
-	client.beginFn = func() (pgx.Tx, error) { return errTx, errors.New("begin fail") }
-	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !errTx.rolledBack {
-		t.Fatalf("expected Begin error with rollback, err=%v rolledBack=%v", err, errTx.rolledBack)
+
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{err: errors.New("exist err")} }
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected error when ExistTable fails")
 	}
 
-	ddlTx := &fakePgTx{
-		execFn: func(s string) (pgconn.CommandTag, error) {
-			if strings.Contains(s, "CREATE TABLE") {
-				return pgconn.CommandTag{}, errors.New("ddl err")
-			}
-			return pgconn.NewCommandTag("OK"), nil
-		},
+	// 表存在但区间计数查询失败
+	client.queryRowFn = func(s string) pgx.Row {
+		if strings.Contains(s, "pg_tables") {
+			return fakeScalarRow{val: 1}
+		}
+		return fakeScalarRow{err: errors.New("count range err")}
 	}
-	client.beginFn = func() (pgx.Tx, error) { return ddlTx, nil }
-	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !ddlTx.rolledBack {
-		t.Fatalf("expected DDL error with rollback, err=%v rolledBack=%v", err, ddlTx.rolledBack)
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected error when countWorkersInRange fails")
 	}
 
-	insTx := &fakePgTx{
-		execFn: func(s string) (pgconn.CommandTag, error) {
-			if strings.Contains(s, "INSERT INTO") {
-				return pgconn.CommandTag{}, errors.New("insert err")
-			}
-			return pgconn.NewCommandTag("OK"), nil
-		},
+	// 表不存在：DDL 普通报错（非 23505/42P07）直接返回
+	client.queryRowFn = func(string) pgx.Row { return fakeScalarRow{val: 0} }
+	client.execFn = func(s string) (pgconn.CommandTag, error) {
+		if strings.Contains(s, "CREATE TABLE") {
+			return pgconn.CommandTag{}, errors.New("ddl err")
+		}
+		return pgconn.NewCommandTag("OK"), nil
 	}
-	client.beginFn = func() (pgx.Tx, error) { return insTx, nil }
-	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil || !insTx.rolledBack {
-		t.Fatalf("expected INSERT error with rollback, err=%v rolledBack=%v", err, insTx.rolledBack)
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected DDL error")
 	}
 
-	okTx := &fakePgTx{}
-	client.beginFn = func() (pgx.Tx, error) { return okTx, nil }
-	if err := pg.InitTableWorkers(ctx, 1, 3); err != nil || !okTx.committed {
-		t.Fatalf("expected InitTableWorkers commit, err=%v committed=%v", err, okTx.committed)
+	// 表不存在：DDL 返回 42P07 但二次 ExistTable 仍返回 false，不得吞错
+	client.execFn = func(s string) (pgconn.CommandTag, error) {
+		if strings.Contains(s, "CREATE TABLE") {
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "42P07", Message: "duplicate table"}
+		}
+		return pgconn.NewCommandTag("OK"), nil
+	}
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected error when concurrent create conflict still has ExistTable=false")
+	}
+
+	// 表不存在：INSERT 报错
+	client.execFn = func(s string) (pgconn.CommandTag, error) {
+		if strings.Contains(s, "INSERT INTO") {
+			return pgconn.CommandTag{}, errors.New("insert err")
+		}
+		return pgconn.NewCommandTag("OK"), nil
+	}
+	if err := pg.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected INSERT error")
+	}
+
+	// 表不存在：成功建表并幂等插入
+	client.execFn = func(string) (pgconn.CommandTag, error) { return pgconn.NewCommandTag("INSERT 0 3"), nil }
+	if err := pg.InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("expected InitTableWorkers success, got %v", err)
 	}
 
 	// GetBeforeWorker：命中 & 非 NoRows 报错
@@ -449,4 +475,109 @@ func TestPostgreSqlDbCRUDPaths(t *testing.T) {
 		t.Fatalf("HeartbeatWorker fallback = (%+v, %v), orig.Version=%d", hb, err, orig.Version)
 	}
 }
+
+func TestPostgreSqlInitTableWorkersIdempotentAndConcurrentCreate(t *testing.T) {
+	ctx := context.Background()
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+
+	// 1. 首次冷启动：必须使用 ON CONFLICT ("id") DO NOTHING
+	var executedSQLs []string
+	client := &dynamicPgClient{
+		queryRowFn: func(string) pgx.Row { return fakeScalarRow{val: 0} },
+		execFn: func(s string) (pgconn.CommandTag, error) {
+			executedSQLs = append(executedSQLs, s)
+			return pgconn.NewCommandTag("OK"), nil
+		},
+		beginFn: func() (pgx.Tx, error) {
+			return &fakePgTx{
+				execFn: func(s string) (pgconn.CommandTag, error) {
+					executedSQLs = append(executedSQLs, s)
+					return pgconn.NewCommandTag("OK"), nil
+				},
+			}, nil
+		},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	pg.InitSql("soc_raindrop_worker")
+	prevDb := Db
+	Db = pg
+	t.Cleanup(func() { Db = prevDb })
+
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("pg cold start InitTableWorkers failed: %v", err)
+	}
+	var sawOnConflict bool
+	for _, s := range executedSQLs {
+		if strings.Contains(strings.ToUpper(s), `ON CONFLICT ("ID") DO NOTHING`) {
+			sawOnConflict = true
+		}
+	}
+	if !sawOnConflict {
+		t.Fatalf("expected idempotent ON CONFLICT (\"id\") DO NOTHING, got SQLs: %v", executedSQLs)
+	}
+
+	// 2. 并发建表冲突（pg_type 23505）：首次 ExistTable=false，建表撞 23505 后二次 ExistTable=true，应放行继续幂等插入
+	executedSQLs = nil
+	existCalls := 0
+	client.queryRowFn = func(s string) pgx.Row {
+		if strings.Contains(s, "pg_tables") {
+			existCalls++
+			if existCalls == 1 {
+				return fakeScalarRow{val: 0}
+			}
+			return fakeScalarRow{val: 1}
+		}
+		return fakeScalarRow{val: 0}
+	}
+	client.execFn = func(s string) (pgconn.CommandTag, error) {
+		executedSQLs = append(executedSQLs, s)
+		if strings.Contains(s, "CREATE TABLE") {
+			return pgconn.CommandTag{}, &pgconn.PgError{Code: "23505", Message: "duplicate key value violates unique constraint pg_type_typname_nsp_index"}
+		}
+		return pgconn.NewCommandTag("INSERT 0 0"), nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("concurrent CREATE TABLE 23505 should recover via idempotent insert, got: %v", err)
+	}
+	if len(executedSQLs) != 2 || !strings.Contains(strings.ToUpper(executedSQLs[1]), "ON CONFLICT") {
+		t.Fatalf("expected CREATE TABLE then ON CONFLICT insert after 23505 recovery, got SQLs: %v", executedSQLs)
+	}
+
+	// 3. 空表自愈：表存在但区间 0 行，跳过建表直接幂等插入
+	executedSQLs = nil
+	client.queryRowFn = func(s string) pgx.Row {
+		if strings.Contains(s, "pg_tables") {
+			return fakeScalarRow{val: 1}
+		}
+		return fakeScalarRow{val: 0}
+	}
+	client.execFn = func(s string) (pgconn.CommandTag, error) {
+		executedSQLs = append(executedSQLs, s)
+		return pgconn.NewCommandTag("INSERT 0 3"), nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("pg empty table recovery failed: %v", err)
+	}
+	if len(executedSQLs) != 1 || !strings.Contains(strings.ToUpper(executedSQLs[0]), "ON CONFLICT") {
+		t.Fatalf("expected only ON CONFLICT insert for empty table recovery, got SQLs: %v", executedSQLs)
+	}
+
+	// 4. 非空表跳过：表存在且区间已有记录，不发 DDL 也不发 INSERT
+	executedSQLs = nil
+	client.queryRowFn = func(s string) pgx.Row {
+		if strings.Contains(s, "pg_tables") {
+			return fakeScalarRow{val: 1}
+		}
+		return fakeScalarRow{val: 3}
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("pg non-empty table skip failed: %v", err)
+	}
+	if len(executedSQLs) != 0 {
+		t.Fatalf("expected no DDL/DML when table already seeded, got SQLs: %v", executedSQLs)
+	}
+}
+
 

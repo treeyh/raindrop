@@ -989,6 +989,145 @@ func TestHeartbeatEdgeBranches(t *testing.T) {
 	}
 }
 
+func TestNewIdAndByCodeTimeStampOutOfRangeProtection(t *testing.T) {
+	// 秒粒度，TimeStampLength=31 => maxTimeStamp = (1<<31)-1 = 2147483647
+	// seqLength = 63 - 31 - 4 - 1 - 1 = 26, timeBackShift = 27, timeStampShift = 32
+	conf := newTestConfig()
+	startTimeDate := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	conf.StartTimeStamp = startTimeDate
+
+	var fakeNowMilli atomic.Int64
+	baseMilli := startTimeDate.Add(10 * time.Second).UnixMilli()
+	fakeNowMilli.Store(baseMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 7, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	const timeBackShift = 27
+	const timeStampShift = 32
+	maxTS := (int64(1) << conf.TimeStampLength) - 1
+
+	// 正常发号建立初始状态
+	id0, err := NewId(ctx)
+	if err != nil || id0 <= 0 {
+		t.Fatalf("initial NewId failed: id=%d err=%v", id0, err)
+	}
+	codeId0, err := NewIdByCode(ctx, "order")
+	if err != nil || codeId0 <= 0 {
+		t.Fatalf("initial NewIdByCode failed: id=%d err=%v", codeId0, err)
+	}
+
+	// 1. 回拨早于 StartTimeStamp（delta = -1）：必须返回 ErrMsgTimeStampOutOfRangeError，不得产出负数且不得污染回拨位
+	fakeNowMilli.Store(startTimeDate.Add(-1 * time.Second).UnixMilli())
+	if id, err := NewId(ctx); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewId before StartTimeStamp = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+	if id, err := NewIdByCode(ctx, "order"); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewIdByCode before StartTimeStamp = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+
+	// 恢复正常前进时间戳：验证此前非法回拨未污染 timeBackBit（仍应为 0）
+	fakeNowMilli.Store(baseMilli + 1000)
+	recoveredId, err := NewId(ctx)
+	if err != nil || recoveredId <= 0 {
+		t.Fatalf("NewId after recovery failed: id=%d err=%v", recoveredId, err)
+	}
+	if got := (recoveredId >> timeBackShift) & 1; got != 0 {
+		t.Fatalf("global timeBackBit polluted by rejected out-of-range backward: got %d, want 0", got)
+	}
+	recoveredCodeId, err := NewIdByCode(ctx, "order")
+	if err != nil || recoveredCodeId <= 0 {
+		t.Fatalf("NewIdByCode after recovery failed: id=%d err=%v", recoveredCodeId, err)
+	}
+	if got := (recoveredCodeId >> timeBackShift) & 1; got != 0 {
+		t.Fatalf("code timeBackBit polluted by rejected out-of-range backward: got %d, want 0", got)
+	}
+
+	// 2. 边界最大值 delta == maxTimeStamp：必须允许且生成正整数，时间戳位严格等于 maxTS
+	fakeNowMilli.Store((startTimeDate.Unix() + maxTS) * 1000)
+	maxId, err := NewId(ctx)
+	if err != nil || maxId <= 0 {
+		t.Fatalf("NewId at exact maxTimeStamp failed: id=%d err=%v", maxId, err)
+	}
+	if gotTS := maxId >> timeStampShift; gotTS != maxTS {
+		t.Fatalf("NewId timestamp bits = %d, want %d", gotTS, maxTS)
+	}
+	maxCodeId, err := NewIdByCode(ctx, "order")
+	if err != nil || maxCodeId <= 0 {
+		t.Fatalf("NewIdByCode at exact maxTimeStamp failed: id=%d err=%v", maxCodeId, err)
+	}
+	if gotTS := maxCodeId >> timeStampShift; gotTS != maxTS {
+		t.Fatalf("NewIdByCode timestamp bits = %d, want %d", gotTS, maxTS)
+	}
+
+	// 3. 超过位宽上限 delta == maxTimeStamp + 1：必须返回 ErrMsgTimeStampOutOfRangeError，不得溢出变负数
+	fakeNowMilli.Store((startTimeDate.Unix() + maxTS + 1) * 1000)
+	if id, err := NewId(ctx); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewId at maxTimeStamp+1 = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+	if id, err := NewIdByCode(ctx, "order"); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewIdByCode at maxTimeStamp+1 = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+}
+
+func TestNewIdAndByCodeOverflowWaitCrossingMaxTimeStamp(t *testing.T) {
+	// seqLength = 1 => maxIdSeq = 1，每毫秒最多 2 个 ID
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 51
+	conf.WorkIdLength = 10
+	conf.ServiceMinWorkId = 1
+	conf.ServiceMaxWorkId = 1023
+	conf.EndBitsLength = 0
+	conf.EndBitsValue = 0
+	startDate := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	conf.StartTimeStamp = startDate
+
+	maxTS := (int64(1) << conf.TimeStampLength) - 1
+	maxMilli := startDate.UnixMilli() + maxTS
+
+	var fakeNowMilli atomic.Int64
+	fakeNowMilli.Store(maxMilli)
+	prevClock := nowUnixMilli
+	nowUnixMilli = func() int64 { return fakeNowMilli.Load() }
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 8, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	// 在最后一毫秒内填满 seq=0, 1
+	for i := 0; i < 2; i++ {
+		if id, err := NewId(ctx); err != nil || id <= 0 {
+			t.Fatalf("NewId #%d at maxMilli failed: id=%d err=%v", i, id, err)
+		}
+		if id, err := NewIdByCode(ctx, "edge"); err != nil || id <= 0 {
+			t.Fatalf("NewIdByCode #%d at maxMilli failed: id=%d err=%v", i, id, err)
+		}
+	}
+
+	// 等待下一毫秒时推进到 maxMilli+1（超出 51 bit），NewId 与 NewIdByCode 均应报错拒绝溢出
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		fakeNowMilli.Store(maxMilli + 1)
+	}()
+	if id, err := NewId(ctx); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewId crossing maxTimeStamp after wait = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+
+	fakeNowMilli.Store(maxMilli)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		fakeNowMilli.Store(maxMilli + 1)
+	}()
+	if id, err := NewIdByCode(ctx, "edge"); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) || id != 0 {
+		t.Fatalf("NewIdByCode crossing maxTimeStamp after wait = (%d, %v), want (0, ErrMsgTimeStampOutOfRangeError)", id, err)
+	}
+}
+
+
 
 
 

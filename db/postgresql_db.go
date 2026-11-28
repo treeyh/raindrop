@@ -18,7 +18,6 @@ type pgExecQuerier interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
 type PostgreSqlDb struct {
@@ -93,7 +92,7 @@ func (m *PostgreSqlDb) ExistTable(ctx context.Context) (bool, error) {
 	return count == 1, nil
 }
 
-// InitTableWorkers 初始化数据
+// InitTableWorkers 初始化表与数据（幂等，支持多副本并发冷启动及空表自愈）
 func (m *PostgreSqlDb) InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
 	if beginId > endId {
 		err := errors.New("endId must be greater than beginId")
@@ -101,38 +100,62 @@ func (m *PostgreSqlDb) InitTableWorkers(ctx context.Context, beginId int64, endI
 		return err
 	}
 
-	values := make([]string, 0)
+	exist, err := m.ExistTable(ctx)
+	if err != nil {
+		return err
+	}
+	if exist {
+		count, err := m.countWorkersInRange(ctx, beginId, endId)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			return nil
+		}
+	} else {
+		if _, err = m.client().Exec(ctx, m.createTableSql); err != nil {
+			if !isPgConcurrentCreateTableErr(err) {
+				log.Error(ctx, err.Error(), err)
+				return err
+			}
+			created, existErr := m.ExistTable(ctx)
+			if existErr != nil || !created {
+				log.Error(ctx, err.Error(), err)
+				return err
+			}
+		}
+	}
 
+	values := make([]string, 0, endId-beginId+1)
 	for i := beginId; i <= endId; i++ {
 		values = append(values, "("+strconv.FormatInt(i, 10)+", '2023-01-01 00:00:00')")
 	}
 
-	rowsSql := "INSERT INTO \"" + m.tableName + "\"(\"id\", \"heartbeat_time\") VALUES " + strings.Join(values, ",") + ";"
-
-	tx, err := m.client().Begin(ctx)
-	if err != nil {
+	rowsSql := "INSERT INTO \"" + m.tableName + "\"(\"id\", \"heartbeat_time\") VALUES " + strings.Join(values, ",") + " ON CONFLICT (\"id\") DO NOTHING;"
+	if _, err = m.client().Exec(ctx, rowsSql); err != nil {
 		log.Error(ctx, err.Error(), err)
-		if tx != nil {
-			tx.Rollback(ctx)
-		}
 		return err
 	}
+	return nil
+}
 
-	_, err = tx.Exec(ctx, m.createTableSql)
-	if err != nil {
+func (m *PostgreSqlDb) countWorkersInRange(ctx context.Context, beginId int64, endId int64) (int64, error) {
+	var count int64
+	s := "SELECT count(*) FROM \"" + m.tableName + "\" WHERE \"del_flag\" = 2 AND \"id\" >= $1 AND \"id\" <= $2"
+	if err := m.client().QueryRow(ctx, s, beginId, endId).Scan(&count); err != nil {
 		log.Error(ctx, err.Error(), err)
-		tx.Rollback(ctx)
-		return err
+		return 0, err
 	}
+	return count, nil
+}
 
-	_, err = tx.Exec(ctx, rowsSql)
-	if err != nil {
-		log.Error(ctx, err.Error(), err)
-		tx.Rollback(ctx)
-		return err
+func isPgConcurrentCreateTableErr(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		// 42P07: duplicate_table; 23505: unique_violation（并发 CREATE TABLE IF NOT EXISTS 偶发 pg_type 唯一冲突）
+		return pgErr.Code == "42P07" || pgErr.Code == "23505"
 	}
-	err = tx.Commit(ctx)
-	return err
+	return false
 }
 
 // GetBeforeWorker 找到该节点之前的worker

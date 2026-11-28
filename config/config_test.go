@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -275,4 +276,39 @@ func TestCheckConfigMiscConstraints(t *testing.T) {
 		t.Fatal("expected error when remaining sequence bit length < 1")
 	}
 }
+
+func TestCheckConfigStartTimeStampBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 拒绝零值 StartTimeStamp（防止用户漏填按公元 1 年起算导致溢出负数）
+	zeroConf := baseValidConfig()
+	zeroConf.StartTimeStamp = time.Time{}
+	if err := CheckConfig(ctx, &zeroConf); !errors.Is(err, consts.ErrMsgStartTimeStampError) {
+		t.Fatalf("expected ErrMsgStartTimeStampError for zero StartTimeStamp, got %v", err)
+	}
+
+	// 2. 毫秒模式下：同秒但晚于当前时刻 100ms 必须拒绝
+	now := time.Now()
+	if now.Nanosecond() > 800_000_000 {
+		time.Sleep(250 * time.Millisecond)
+		now = time.Now()
+	}
+	subSecFutureConf := baseValidConfig()
+	subSecFutureConf.TimeUnit = consts.TimeUnitMillisecond
+	subSecFutureConf.TimeStampLength = 41
+	subSecFutureConf.StartTimeStamp = now.Add(100 * time.Millisecond)
+	if err := CheckConfig(ctx, &subSecFutureConf); !errors.Is(err, consts.ErrMsgStartTimeStampError) {
+		t.Fatalf("expected ErrMsgStartTimeStampError for sub-second future StartTimeStamp (same unix sec), got %v", err)
+	}
+
+	// 3. 启动当下即超出 TimeStampLength 位宽上限（1900 年至今超过 41-bit 毫秒约 69.7 年上限）
+	overflowConf := baseValidConfig()
+	overflowConf.TimeUnit = consts.TimeUnitMillisecond
+	overflowConf.TimeStampLength = 41
+	overflowConf.StartTimeStamp = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := CheckConfig(ctx, &overflowConf); !errors.Is(err, consts.ErrMsgTimeStampOutOfRangeError) {
+		t.Fatalf("expected ErrMsgTimeStampOutOfRangeError for overly old StartTimeStamp, got %v", err)
+	}
+}
+
 

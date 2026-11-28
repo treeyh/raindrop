@@ -153,47 +153,59 @@ func TestMySqlDbCRUDPaths(t *testing.T) {
 		t.Fatal("expected GetNowTime error")
 	}
 
-	// InitTableWorkers：beginId > endId、Begin 失败、建表失败、插数据失败、成功提交
+	// InitTableWorkers：beginId > endId、ExistTable 失败、countWorkersInRange 失败、建表失败、插数据失败、成功
 	if err := m.InitTableWorkers(ctx, 5, 2); err == nil {
 		t.Fatal("expected error when beginId > endId")
 	}
-	b.beginErr = errors.New("begin fail")
-	if err := m.InitTableWorkers(ctx, 1, 2); err == nil {
-		t.Fatal("expected error when Begin fails")
-	}
-	b.beginErr = nil
 
-	// 建表 Exec 失败并回滚
-	b.rolledBack = false
+	// 表存在但区间计数查询失败
+	b.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		if strings.Contains(q, "information_schema.tables") {
+			return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(1)}}}, nil
+		}
+		return nil, errors.New("count range error")
+	}
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected error when countWorkersInRange fails")
+	}
+
+	// 表不存在时：建表 Exec 失败
+	b.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(0)}}}, nil
+	}
 	b.execFn = func(q string, _ []driver.NamedValue) (driver.Result, error) {
 		if strings.Contains(q, "CREATE TABLE") {
 			return nil, errors.New("ddl error")
 		}
 		return fakeSQLResult{rows: 1}, nil
 	}
-	if err := m.InitTableWorkers(ctx, 1, 2); err == nil || !b.rolledBack {
-		t.Fatalf("expected ddl error with rollback, err=%v rolledBack=%v", err, b.rolledBack)
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected ddl error")
 	}
 
-	// 插入 Exec 失败并回滚
-	b.rolledBack = false
+	// 表不存在时：插入 Exec 失败
 	b.execFn = func(q string, _ []driver.NamedValue) (driver.Result, error) {
-		if strings.Contains(q, "INSERT INTO") {
+		if strings.Contains(q, "INSERT IGNORE") {
 			return nil, errors.New("insert error")
 		}
 		return fakeSQLResult{rows: 1}, nil
 	}
-	if err := m.InitTableWorkers(ctx, 1, 2); err == nil || !b.rolledBack {
-		t.Fatalf("expected insert error with rollback, err=%v rolledBack=%v", err, b.rolledBack)
+	if err := m.InitTableWorkers(ctx, 1, 2); err == nil {
+		t.Fatal("expected insert error")
 	}
 
-	// 成功提交
-	b.committed = false
+	// 表不存在时：成功建表并幂等插入
 	b.execFn = func(_ string, _ []driver.NamedValue) (driver.Result, error) {
-		return fakeSQLResult{rows: 1}, nil
+		return fakeSQLResult{rows: 3}, nil
 	}
-	if err := m.InitTableWorkers(ctx, 1, 3); err != nil || !b.committed {
-		t.Fatalf("expected commit success, err=%v committed=%v", err, b.committed)
+	if err := m.InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("expected InitTableWorkers success, got %v", err)
 	}
 
 	// GetBeforeWorker：命中、无行、报错
@@ -308,3 +320,77 @@ func TestMySqlDbCRUDPaths(t *testing.T) {
 		t.Fatalf("HeartbeatWorker readback fallback = (%+v, %v), orig.Version=%d", hb, err, orig.Version)
 	}
 }
+
+func TestMySqlInitTableWorkersIdempotentAndEmptyTableRecovery(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. 首次冷启动（表不存在）：必须执行 CREATE TABLE + INSERT IGNORE（带反引号表名）
+	var executedSQLs []string
+	b := &fakeSQLBehavior{
+		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(q, "DATABASE()") {
+				return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+			}
+			return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(0)}}}, nil
+		},
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			executedSQLs = append(executedSQLs, q)
+			return fakeSQLResult{rows: 1}, nil
+		},
+	}
+	m := setupFakeMySqlDb(t, b)
+	prevDb := Db
+	Db = m
+	t.Cleanup(func() { Db = prevDb })
+
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("cold start InitTableWorkers failed: %v", err)
+	}
+	var sawInsertIgnore bool
+	for _, s := range executedSQLs {
+		if strings.Contains(strings.ToUpper(s), "INSERT IGNORE INTO `SOC_RAINDROP_WORKER`") {
+			sawInsertIgnore = true
+		}
+	}
+	if !sawInsertIgnore {
+		t.Fatalf("expected idempotent INSERT IGNORE INTO `soc_raindrop_worker`, got SQLs: %v", executedSQLs)
+	}
+
+	// 2. 空表自愈（模拟 MySQL DDL 隐式提交后残留 0 行空表）：表存在但区间内 0 行，必须跳过建表并补齐数据
+	executedSQLs = nil
+	b.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		if strings.Contains(q, "information_schema.tables") {
+			return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(1)}}}, nil
+		}
+		// 区间 worker 数量查询返回 0
+		return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(0)}}}, nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("empty table recovery failed: %v", err)
+	}
+	if len(executedSQLs) != 1 || !strings.Contains(strings.ToUpper(executedSQLs[0]), "INSERT IGNORE") {
+		t.Fatalf("expected only INSERT IGNORE for empty table recovery, got SQLs: %v", executedSQLs)
+	}
+
+	// 3. 已有非空表：表存在且区间已有记录，必须既不建表也不插入
+	executedSQLs = nil
+	b.queryFn = func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+		if strings.Contains(q, "DATABASE()") {
+			return &multiSQLRows{cols: []string{"db"}, rows: [][]driver.Value{{"testdb"}}}, nil
+		}
+		if strings.Contains(q, "information_schema.tables") {
+			return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(1)}}}, nil
+		}
+		return &multiSQLRows{cols: []string{"cnt"}, rows: [][]driver.Value{{int64(3)}}}, nil
+	}
+	if err := InitTableWorkers(ctx, 1, 3); err != nil {
+		t.Fatalf("non-empty table skip failed: %v", err)
+	}
+	if len(executedSQLs) != 0 {
+		t.Fatalf("expected no DDL/DML when table already seeded, got SQLs: %v", executedSQLs)
+	}
+}
+
