@@ -696,13 +696,13 @@ func TestCalcTimestampAllUnitsAndGetNowTimeSeq(t *testing.T) {
 	}
 
 	// GetNowTimeSeq：未初始化（timeUnit==0）返回缓存值，初始化后返回实时计算值
-	prevUnit := timeUnit
+	prevUnit := getTimeUnit()
 	prevNow := nowTimeSeq.Load()
 	t.Cleanup(func() {
-		timeUnit = prevUnit
+		setTimeUnit(prevUnit)
 		nowTimeSeq.Store(prevNow)
 	})
-	timeUnit = 0
+	setTimeUnit(0)
 	nowTimeSeq.Store(12345)
 	if got := GetNowTimeSeq(ctx); got != 12345 {
 		t.Fatalf("GetNowTimeSeq uninitialized = %d, want 12345", got)
@@ -1760,15 +1760,15 @@ func TestActivateWorkerPropagatesRealDbErrorImmediately(t *testing.T) {
 
 func TestWaitNextTimeSliceForReleaseRequiresStrictForwardProgress(t *testing.T) {
 	prevClock := nowUnixMilli
-	prevUnit := timeUnit
+	prevUnit := getTimeUnit()
+	prevMaxIssued := maxIssuedTimeSeq.Swap(0)
 	t.Cleanup(func() {
 		nowUnixMilli = prevClock
-		timeUnit = prevUnit
+		setTimeUnit(prevUnit)
+		maxIssuedTimeSeq.Store(prevMaxIssued)
 	})
 
-	timeUnit = consts.TimeUnitMillisecond
-	var fakeNow atomic.Int64
-	fakeNow.Store(1000)
+	setTimeUnit(consts.TimeUnitMillisecond)
 	var reads atomic.Int32
 	nowUnixMilli = func() int64 {
 		n := reads.Add(1)
@@ -1782,7 +1782,9 @@ func TestWaitNextTimeSliceForReleaseRequiresStrictForwardProgress(t *testing.T) 
 		}
 	}
 
-	if err := waitNextTimeSliceForRelease(context.Background()); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := waitNextTimeSliceForRelease(ctx); err != nil {
 		t.Fatalf("waitNextTimeSliceForRelease failed: %v", err)
 	}
 	if got := reads.Load(); got < 3 {
@@ -1939,17 +1941,18 @@ func TestGracefullyReleasedWorkerAllowsSameCodeReuseWhileBlockingCrossNodeHijack
 	})
 
 	dbNow := time.Now()
-	// 模拟 ReleaseWorker 写入：heartbeat_time = dbNow - 60s, update_time = dbNow
-	// 异机 QueryFreeWorkers(dbNow - 120s) 此时查不到该槽位（60s 跨机安全冷却期），
-	// 但同机同 code 重启（PriorityEqualCodeWorkId=true）应识别优雅释放并安全复用。
+	// 模拟 ReleaseWorker 写入：heartbeat_time = dbNow - 50s, update_time = dbNow
+	// 1. 异机节点（不匹配同 code，走 QueryFreeWorkers(dbNow - 120s)）此时处于 70s 冷却期，查不到 12 号槽位，应落到 13 号；
+	// 2. 同机同 code 重启（PriorityEqualCodeWorkId=true）通过 update_time - heartbeat_time >= 45s 识别优雅释放，直接安全复用 12 号。
 	releasedRow := &model.RaindropWorker{
 		Id:            12,
 		TimeUnit:      consts.TimeUnitSecond,
-		HeartbeatTime: dbNow.Add(-60 * time.Second),
+		HeartbeatTime: dbNow.Add(-50 * time.Second),
 		UpdateTime:    dbNow,
 		Version:       3,
 		DelFlag:       2,
 	}
+	queryFreeCalls := 0
 	db.Db = &stubDb{
 		getNowTimeFn: func(context.Context) (time.Time, error) { return dbNow, nil },
 		getBeforeFn: func(_ context.Context, code string) (*model.RaindropWorker, error) {
@@ -1958,6 +1961,7 @@ func TestGracefullyReleasedWorkerAllowsSameCodeReuseWhileBlockingCrossNodeHijack
 			return &cp, nil
 		},
 		queryFreeFn: func(_ context.Context, threshold time.Time) ([]model.RaindropWorker, error) {
+			queryFreeCalls++
 			if releasedRow.HeartbeatTime.Before(threshold) {
 				t.Fatalf("released worker heartbeat_time=%s must NOT be visible to cross-node QueryFreeWorkers(threshold=%s)", releasedRow.HeartbeatTime, threshold)
 			}
@@ -1968,11 +1972,24 @@ func TestGracefullyReleasedWorkerAllowsSameCodeReuseWhileBlockingCrossNodeHijack
 	conf := newTestConfig()
 	conf.ServiceMinWorkId = 10
 	conf.ServiceMaxWorkId = 15
-	conf.PriorityEqualCodeWorkId = true
 	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
 
+	// 场景 1：异机节点（PriorityEqualCodeWorkId=false）必须真正进入 QueryFreeWorkers 且不得抢占 12 号
+	conf.PriorityEqualCodeWorkId = false
 	if err := Init(ctx, conf); err != nil {
-		t.Fatalf("Init failed: %v", err)
+		t.Fatalf("cross-node Init failed: %v", err)
+	}
+	if queryFreeCalls != 1 {
+		t.Fatalf("expected QueryFreeWorkers called once for cross-node Init, got %d", queryFreeCalls)
+	}
+	if got := GetWorkerId(ctx); got != 13 {
+		t.Fatalf("cross-node Init must NOT hijack gracefully released worker 12 during 70s cooldown; want 13, got %d", got)
+	}
+
+	// 场景 2：同机同 code 重启（PriorityEqualCodeWorkId=true）应识别优雅释放立即复用 12 号
+	conf.PriorityEqualCodeWorkId = true
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("same-code Init failed: %v", err)
 	}
 	if got := GetWorkerId(ctx); got != 12 {
 		t.Fatalf("expected same-code gracefully released worker 12 reused immediately, got %d", got)
@@ -2139,6 +2156,154 @@ func TestActivateWorkerTimeoutDuringDbCallReturnsWorkersNotAvailable(t *testing.
 	err := Init(ctx, conf)
 	if !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
 		t.Fatalf("internal WorkerActivateTimeout expiring during DB call must return ErrMsgWorkersNotAvailable, got %v", err)
+	}
+}
+
+func TestConcurrentInitCloseHeartbeatAndNewIdByCodeWithLoggingRace(t *testing.T) {
+	prevDb := db.Db
+	prevInterval := heartbeatInterval
+	heartbeatInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		heartbeatInterval = prevInterval
+		db.Db = prevDb
+	})
+
+	db.Db = &stubDb{worker: &model.RaindropWorker{Id: 11, Version: 1, DelFlag: 2}}
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 44
+	conf.Logger = logger.New(discardWriter{}, logger.Debug, false)
+
+	if err := Init(context.Background(), conf); err != nil {
+		t.Fatalf("initial Init failed: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	// 并发发号（含 NewId、NewIdByCode、GetNowTimeSeq）+ 并发交替 Init/Close（带活跃心跳与 Debug 日志）
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = NewId(context.Background())
+				}
+			}
+		}()
+		code := "biz_" + strconv.Itoa(i)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = NewIdByCode(context.Background(), code)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = GetNowTimeSeq(context.Background())
+				}
+			}
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			c := conf
+			c.TimeBackBitValue = i % 2
+			c.Logger = logger.New(discardWriter{}, logger.Debug, false)
+			_ = Init(context.Background(), c)
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_ = Close(closeCtx)
+			cancel()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+func TestCloseWaitsStrictlyPastMaxIssuedTimeSeqWithoutFlip(t *testing.T) {
+	prevDb := db.Db
+	prevClock := nowUnixMilli
+	t.Cleanup(func() {
+		nowUnixMilli = prevClock
+		_ = Close(context.Background())
+		db.Db = prevDb
+	})
+
+	base := time.Date(2025, 6, 1, 0, 0, 10, 0, time.UTC).UnixMilli()
+	var fakeNow atomic.Int64
+	fakeNow.Store(base)
+	nowUnixMilli = func() int64 { return fakeNow.Load() }
+
+	releaseAt := atomic.Int64{}
+	db.Db = &stubDb{
+		worker: &model.RaindropWorker{Id: 6, Version: 1, DelFlag: 2},
+		releaseFn: func(_ context.Context, _ *model.RaindropWorker) error {
+			releaseAt.Store(fakeNow.Load())
+			return nil
+		},
+	}
+
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 44
+	ctx := context.WithValue(context.Background(), consts.ProjectName, consts.SkipHeartbeat)
+	if err := Init(ctx, conf); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId failed: %v", err)
+	}
+
+	// 模拟关机时时钟略微回退（未发生发号回拨翻转），Close 必须等到时钟严格大于历史 maxIssuedTimeSeq=base 才释放
+	var reads atomic.Int32
+	nowUnixMilli = func() int64 {
+		switch reads.Add(1) {
+		case 1:
+			fakeNow.Store(base - 2)
+		case 2:
+			fakeNow.Store(base - 1)
+		case 3:
+			fakeNow.Store(base)
+		default:
+			fakeNow.Store(base + 1)
+		}
+		return fakeNow.Load()
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := Close(closeCtx); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if got := releaseAt.Load(); got <= base {
+		t.Fatalf("Close released worker at ts=%d, must wait strictly past maxIssuedTimeSeq=%d", got, base)
 	}
 }
 

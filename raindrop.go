@@ -19,11 +19,11 @@ import (
 var (
 	log logger.ILogger
 
-	dsnPasswordPattern    = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
-	libpqPasswordPattern  = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
-	libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
-	urlQueryKeyPattern    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)
-	mysqlHostAddrPattern  = regexp.MustCompile(`@[a-zA-Z0-9_-]*\([^)]*\)/`)
+	dsnPasswordPattern     = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
+	libpqPasswordPattern   = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
+	urlSchemePrefixPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+	libpqKeyPrefixPattern  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
+	urlQueryKeyPattern     = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)
 )
 
 // Init 初始化
@@ -106,33 +106,23 @@ func maskDbUrl(raw string) string {
 	}
 	prefix := ""
 	rest := s
-	if schemeIdx := strings.Index(s, "://"); schemeIdx >= 0 {
-		prefix = s[:schemeIdx+3]
-		rest = s[schemeIdx+3:]
+	if loc := urlSchemePrefixPattern.FindStringIndex(s); loc != nil {
+		prefix = s[:loc[1]]
+		rest = s[loc[1]:]
 	} else if libpqKeyPrefixPattern.MatchString(s) {
 		// PostgreSQL libpq key=value 格式：未加引号的值仅按空白截断，不被 '&' 分隔，且支持反斜杠转义空格
 		return libpqPasswordPattern.ReplaceAllString(s, "${1}******")
 	}
 
-	atIdx := -1
-	if prefix == "" {
-		// MySQL DSN 协议包装形式（@tcp(...)/、@unix(...)/、@(...)/）可直接精准定位主机分隔符 '@'
-		if locs := mysqlHostAddrPattern.FindAllStringIndex(rest, -1); len(locs) > 0 {
-			atIdx = locs[len(locs)-1][0]
+	authority := rest
+	if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
+		beforeQ := rest[:lastQ]
+		afterQ := rest[lastQ+1:]
+		if isUrlQueryBoundary(beforeQ, afterQ) {
+			authority = beforeQ
 		}
 	}
-	if atIdx < 0 {
-		authority := rest
-		if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
-			beforeQ := rest[:lastQ]
-			afterQ := rest[lastQ+1:]
-			if isUrlQueryBoundary(beforeQ, afterQ) {
-				authority = beforeQ
-			}
-		}
-		atIdx = strings.LastIndex(authority, "@")
-	}
-	if atIdx >= 0 {
+	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
 		userInfo := rest[:atIdx]
 		if colonIdx := strings.Index(userInfo, ":"); colonIdx >= 0 {
 			rest = userInfo[:colonIdx+1] + "******" + rest[atIdx:]
@@ -151,13 +141,11 @@ func isUrlQueryBoundary(beforeQ, afterQ string) bool {
 	if !urlQueryKeyPattern.MatchString(afterQ) {
 		return false
 	}
-	// 若首个参数内出现 "@.../"（如无 query 的密码含 "?k=v@host/db"），说明 '?' 位于密码内部而非 query 边界
-	firstParam := afterQ
-	if ampIdx := strings.Index(firstParam, "&"); ampIdx >= 0 {
-		firstParam = firstParam[:ampIdx]
-	}
-	if atIdx := strings.Index(firstParam, "@"); atIdx >= 0 && strings.Contains(firstParam[atIdx+1:], "/") {
-		return false
+	// 若任意 '&' 分段内出现 "@.../"（如无 query 的密码含 "?k=v&m=n@host/db" 或 "@/db"），说明 '?' 位于密码内部而非 query 边界
+	for _, param := range strings.Split(afterQ, "&") {
+		if atIdx := strings.Index(param, "@"); atIdx >= 0 && strings.Contains(param[atIdx+1:], "/") {
+			return false
+		}
 	}
 	return true
 }
@@ -214,7 +202,7 @@ func checkDbTimeInterval(ctx context.Context) error {
 		return err
 	}
 
-	if now.Unix() > (dbNow.Unix()+consts.DatabaseTimeInterval) || now.Unix() < (dbNow.Unix()-consts.DatabaseTimeInterval) {
+	if now.Sub(dbNow).Abs() > time.Duration(consts.DatabaseTimeInterval)*time.Second {
 		log.Error(ctx, consts.ErrMsgDatabaseServerTimeInterval.Error()+". system now time:"+now.String()+"; system now unix: "+strconv.FormatInt(now.Unix(), 10)+" ; db now time:"+dbNow.String()+"; db now unix: "+strconv.FormatInt(dbNow.Unix(), 10))
 		panic(consts.ErrMsgDatabaseServerTimeInterval.Error())
 		// return consts.ErrMsgDatabaseServerTimeInterval

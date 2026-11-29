@@ -183,7 +183,7 @@ func initTestMySqlDb(ctx context.Context) error {
 	return nil
 }
 
-var testLibpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
+var testLibpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
 
 // initTestPostgreSqlDb 初始化PostgreSql
 func initTestPostgreSqlDb(ctx context.Context) error {
@@ -191,7 +191,11 @@ func initTestPostgreSqlDb(ctx context.Context) error {
 	var err error
 	dbUrl := strings.TrimSpace(dbConfig.DbUrl)
 	lower := strings.ToLower(dbUrl)
-	if dbUrl != "" && !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") && !testLibpqKeyPrefixPattern.MatchString(dbUrl) {
+	if strings.HasPrefix(lower, "postgres://") {
+		dbUrl = "postgres://" + dbUrl[len("postgres://"):]
+	} else if strings.HasPrefix(lower, "postgresql://") {
+		dbUrl = "postgresql://" + dbUrl[len("postgresql://"):]
+	} else if dbUrl != "" && !testLibpqKeyPrefixPattern.MatchString(dbUrl) {
 		dbUrl = "postgres://" + dbUrl
 	}
 	_pgDbPool, err = pgxpool.New(ctx, dbUrl)

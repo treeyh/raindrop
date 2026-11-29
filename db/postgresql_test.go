@@ -162,9 +162,14 @@ func TestNormalizePostgresURL(t *testing.T) {
 			want: "postgresql://user:pass@localhost:5432/mydb?sslmode=disable",
 		},
 		{
-			name: "uppercase scheme trimmed and preserved",
+			name: "uppercase postgres scheme normalized to lowercase for pgx",
 			in:   "  POSTGRES://user:pass@localhost:5432/mydb  ",
-			want: "POSTGRES://user:pass@localhost:5432/mydb",
+			want: "postgres://user:pass@localhost:5432/mydb",
+		},
+		{
+			name: "mixed-case postgresql scheme normalized to lowercase for pgx",
+			in:   "  PostgreSQL://user:pass@localhost:5432/mydb?sslmode=disable  ",
+			want: "postgresql://user:pass@localhost:5432/mydb?sslmode=disable",
 		},
 		{
 			name: "legacy scheme-less URL gets postgres prefix",
@@ -187,6 +192,11 @@ func TestNormalizePostgresURL(t *testing.T) {
 			want: "host=127.0.0.1 port=5432 user=proot password=p@ssword dbname=test sslmode=disable",
 		},
 		{
+			name: "libpq key-value DSN with spaces around equals preserved",
+			in:   "host = 127.0.0.1 port = 5432 user = proot password = p@ssword dbname = test",
+			want: "host = 127.0.0.1 port = 5432 user = proot password = p@ssword dbname = test",
+		},
+		{
 			name: "empty string",
 			in:   "   ",
 			want: "",
@@ -195,8 +205,14 @@ func TestNormalizePostgresURL(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := normalizePostgresURL(tc.in); got != tc.want {
+			got := normalizePostgresURL(tc.in)
+			if got != tc.want {
 				t.Fatalf("normalizePostgresURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			if got != "" {
+				if _, err := pgxpool.ParseConfig(got); err != nil {
+					t.Fatalf("pgxpool.ParseConfig(%q) failed: %v", got, err)
+				}
 			}
 		})
 	}
@@ -618,7 +634,7 @@ func TestPostgreSqlReleaseWorker(t *testing.T) {
 	if err := pg.ReleaseWorker(ctx, &model.RaindropWorker{Id: 4, Version: 7}); err != nil {
 		t.Fatalf("ReleaseWorker failed: %v", err)
 	}
-	if !strings.Contains(lastSQL, "NOW() - INTERVAL '60 seconds'") ||
+	if !strings.Contains(lastSQL, "NOW() - INTERVAL '50 seconds'") ||
 		!strings.Contains(lastSQL, `"update_time" = NOW()`) ||
 		!strings.Contains(lastSQL, `"version" = $2`) {
 		t.Fatalf("unexpected PG release SQL: %s", lastSQL)

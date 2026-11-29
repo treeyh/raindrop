@@ -414,7 +414,7 @@ func TestMySqlReleaseWorkerAndDbClose(t *testing.T) {
 	if err := m.ReleaseWorker(ctx, &model.RaindropWorker{Id: 3, Version: 9}); err != nil {
 		t.Fatalf("ReleaseWorker failed: %v", err)
 	}
-	if !strings.Contains(lastSQL, "DATE_SUB(NOW(), INTERVAL 60 SECOND)") ||
+	if !strings.Contains(lastSQL, "DATE_SUB(NOW(), INTERVAL 50 SECOND)") ||
 		!strings.Contains(lastSQL, "`update_time` = NOW()") ||
 		!strings.Contains(lastSQL, "`version` = ?") {
 		t.Fatalf("unexpected MySQL release SQL: %s", lastSQL)

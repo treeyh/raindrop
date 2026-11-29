@@ -267,14 +267,14 @@ func (m *PostgreSqlDb) HeartbeatWorker(ctx context.Context, worker *model.Raindr
 	return &updated, nil
 }
 
-// ReleaseWorker 优雅释放worker（仅在版本号匹配且未删除时将heartbeat_time回退60秒并更新update_time：
-// 1. 保留60秒跨机时钟偏差安全冷却期，且避免插队到长期冷槽位之前；
-// 2. 通过 update_time - heartbeat_time = 60s 标记优雅释放，供同机同 code 重启安全复用）
+// ReleaseWorker 优雅释放worker（仅在版本号匹配且未删除时将heartbeat_time回退50秒并更新update_time：
+// 1. 保留70秒跨机时钟偏差安全冷却期（相对60秒极限跨机偏差留10秒余量），且避免插队到长期冷槽位之前；
+// 2. 通过 update_time - heartbeat_time = 50s 标记优雅释放，供同机同 code 重启安全复用）
 func (m *PostgreSqlDb) ReleaseWorker(ctx context.Context, worker *model.RaindropWorker) error {
 	if worker == nil {
 		return nil
 	}
-	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = NOW() - INTERVAL '60 seconds', \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 AND \"del_flag\" = 2 "
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = NOW() - INTERVAL '50 seconds', \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 AND \"del_flag\" = 2 "
 	if _, err := m.client().Exec(ctx, sqlStr, worker.Id, worker.Version); err != nil {
 		log.Error(ctx, "release worker fail: "+err.Error(), err)
 		return err

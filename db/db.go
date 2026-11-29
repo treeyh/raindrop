@@ -148,7 +148,7 @@ func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l l
 	return nil
 }
 
-var libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
+var libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
 
 func normalizePostgresURL(raw string) string {
 	dbUrl := strings.TrimSpace(raw)
@@ -156,10 +156,14 @@ func normalizePostgresURL(raw string) string {
 		return ""
 	}
 	lower := strings.ToLower(dbUrl)
-	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
-		return dbUrl
+	// pgx/v5 对 scheme 大小写敏感，必须归一化为小写 postgres:// 或 postgresql://
+	if strings.HasPrefix(lower, "postgres://") {
+		return "postgres://" + dbUrl[len("postgres://"):]
 	}
-	// libpq key=value 格式（以合法参数名=开头，兼容密码含 @ 的场景）原样透传；其余兼容无 scheme 前缀的历史写法
+	if strings.HasPrefix(lower, "postgresql://") {
+		return "postgresql://" + dbUrl[len("postgresql://"):]
+	}
+	// libpq key=value 格式（以合法参数名=开头，兼容等号前空白及密码含 @）原样透传；其余兼容无 scheme 前缀的历史写法
 	if libpqKeyPrefixPattern.MatchString(dbUrl) {
 		return dbUrl
 	}

@@ -503,6 +503,31 @@ func TestMaskDbUrl(t *testing.T) {
 			in:   "postgres://pg_user:a/b?k=v@127.0.0.1:5432/testdb",
 			want: "postgres://pg_user:******@127.0.0.1:5432/testdb",
 		},
+		{
+			name: "mysql dsn password containing scheme separator",
+			in:   "dev_user:p://w@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+		},
+		{
+			name: "libpq dsn with url in application_name and ampersand in password",
+			in:   "host=127.0.0.1 user=pg password=My&Secret dbname=test application_name=https://svc",
+			want: "host=127.0.0.1 user=pg password=****** dbname=test application_name=https://svc",
+		},
+		{
+			name: "libpq dsn with spaces around equals and ampersand in password",
+			in:   "host = 127.0.0.1 user = pg password = My&Secret dbname = test",
+			want: "host = 127.0.0.1 user = pg password = ****** dbname = test",
+		},
+		{
+			name: "default-addr mysql dsn with multi-param-like password",
+			in:   "dev_user:a/b?k=v&m=n@/testdb",
+			want: "dev_user:******@/testdb",
+		},
+		{
+			name: "query-less postgres url with multi-param-like password",
+			in:   "postgres://pg_user:a/b?k=v&m=n@127.0.0.1:5432/testdb",
+			want: "postgres://pg_user:******@127.0.0.1:5432/testdb",
+		},
 	}
 
 	for _, tc := range cases {
