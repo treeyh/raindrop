@@ -3,6 +3,7 @@ package raindrop
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/treeyh/raindrop/db"
 	"github.com/treeyh/raindrop/logger"
 	"github.com/treeyh/raindrop/model"
+	"github.com/treeyh/raindrop/worker"
 )
 
 type stubRaindropDb struct {
@@ -421,6 +423,61 @@ func TestMaskDbUrl(t *testing.T) {
 			in:   "postgres://user@127.0.0.1:5432/db?password=qsecret&sslmode=disable",
 			want: "postgres://user@127.0.0.1:5432/db?password=******&sslmode=disable",
 		},
+		{
+			name: "mysql password containing question mark",
+			in:   "dev_user:Abc?1234@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+		},
+		{
+			name: "postgres password containing question mark and at-sign with email in query",
+			in:   "postgres://pg_user:Pg?Sec@ret!@127.0.0.1:5432/testdb?email=a@b.com&loc=Asia/Shanghai",
+			want: "postgres://pg_user:******@127.0.0.1:5432/testdb?email=a@b.com&loc=Asia/Shanghai",
+		},
+		{
+			name: "mysql password containing at-sign before question mark",
+			in:   "dev_user:a@b?c@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+		},
+		{
+			name: "postgres without userinfo but with email in query",
+			in:   "postgres://127.0.0.1:5432/testdb?email=a@b.com&loc=Asia/Shanghai",
+			want: "postgres://127.0.0.1:5432/testdb?email=a@b.com&loc=Asia/Shanghai",
+		},
+		{
+			name: "postgres without query string but question mark in password",
+			in:   "postgres://pg_user:Pg?123@127.0.0.1:5432/testdb",
+			want: "postgres://pg_user:******@127.0.0.1:5432/testdb",
+		},
+		{
+			name: "postgres without db path and query with email",
+			in:   "postgres://pg_user:secret@127.0.0.1:5432?email=a@b.com",
+			want: "postgres://pg_user:******@127.0.0.1:5432?email=a@b.com",
+		},
+		{
+			name: "mysql password containing multiple question marks",
+			in:   "dev_user:p??w@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+		},
+		{
+			name: "mysql password containing slash before question mark",
+			in:   "dev_user:a/b?c@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?charset=utf8mb4",
+		},
+		{
+			name: "mysql password containing at-sign slash and multiple question marks with query email and slash",
+			in:   "dev_user:a@b?c/d?e@tcp(127.0.0.1:3306)/testdb?email=a@b.com&loc=Asia/Shanghai",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb?email=a@b.com&loc=Asia/Shanghai",
+		},
+		{
+			name: "mysql password containing at-sign before question mark without query string",
+			in:   "dev_user:a@b?c@tcp(127.0.0.1:3306)/testdb",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb",
+		},
+		{
+			name: "libpq key-value with ipv6 host and at-sign in password",
+			in:   "host=::1 port=5432 user=proot password=p@ssword dbname=test sslmode=disable",
+			want: "host=::1 port=5432 user=proot password=****** dbname=test sslmode=disable",
+		},
 	}
 
 	for _, tc := range cases {
@@ -430,6 +487,64 @@ func TestMaskDbUrl(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
+	prevDb := db.Db
+	prevLog := log
+	t.Cleanup(func() {
+		_ = worker.Close(context.Background())
+		db.Db = prevDb
+		log = prevLog
+	})
+
+	db.Db = &stubRaindropDb{worker: &model.RaindropWorker{Id: 5, Version: 1, DelFlag: 2}}
+	conf := config.RainDropConfig{
+		IdMode:           consts.IdModeSnowflake,
+		DbConfig:         config.RainDropDbConfig{DbType: consts.DbTypePostgreSQL, DbUrl: "postgres://user:pass@127.0.0.1:1/db?connect_timeout=1"},
+		Logger:           logger.New(noopLogWriter{}, logger.Error, false),
+		ServicePort:      8080,
+		TimeUnit:         consts.TimeUnitSecond,
+		StartTimeStamp:   time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC),
+		TimeStampLength:  31,
+		WorkIdLength:     4,
+		ServiceMinWorkId: 1,
+		ServiceMaxWorkId: 15,
+	}
+	runtime.GC()
+	baseGoroutines := runtime.NumGoroutine()
+
+	// 先启动一个带活跃后台心跳的 worker
+	if err := worker.Init(context.Background(), conf); err != nil {
+		t.Fatalf("worker.Init failed: %v", err)
+	}
+	if runtime.NumGoroutine() <= baseGoroutines {
+		t.Fatalf("expected heartbeat goroutine running after worker.Init: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
+	}
+
+	// 再次调用 raindrop.Init（连不上端口 1 会在 initDb 触发 Fatal/panic），
+	// 但在此之前必须已经调用 worker.StopHeartbeat() 停止并等待旧心跳协程退出
+	didPanic := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				didPanic = true
+			}
+		}()
+		Init(context.Background(), conf)
+	}()
+	if !didPanic {
+		t.Fatal("expected Init to panic on unreachable DB port")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseGoroutines+1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected old heartbeat goroutine stopped before initDb: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 }
 
 

@@ -56,19 +56,22 @@ func getTestContext() context.Context {
 	return ctx
 }
 
+func getTestTableName() string {
+	if tbl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_TABLE_NAME")); tbl != "" {
+		return tbl
+	}
+	return tableName
+}
+
 func getTestConfig() config.RainDropDbConfig {
 	dbType := strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_TYPE"))
 	if dbType == "" {
 		dbType = consts.DbTypePostgreSQL
 	}
-	tbl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_TABLE_NAME"))
-	if tbl == "" {
-		tbl = tableName
-	}
 	return config.RainDropDbConfig{
 		DbType:    dbType,
 		DbUrl:     strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_URL")),
-		TableName: tbl,
+		TableName: getTestTableName(),
 	}
 }
 
@@ -172,6 +175,8 @@ func initTestMySqlDb(ctx context.Context) error {
 
 	err = _mysqlDbConn.Ping()
 	if err != nil {
+		_ = _mysqlDbConn.Close()
+		_mysqlDbConn = nil
 		return err
 	}
 	return nil
@@ -202,9 +207,10 @@ func initTestPostgreSqlDb(ctx context.Context) error {
 
 // dropTestWorkerTable 删除表
 func dropTestWorkerTable(ctx context.Context, dbType string) error {
-	s := "DROP TABLE IF EXISTS " + tableName + ";"
+	tbl := getTestTableName()
+	s := "DROP TABLE IF EXISTS " + tbl + ";"
 
-	if dbType == consts.DbTypeMySql {
+	if strings.ToLower(strings.TrimSpace(dbType)) == consts.DbTypeMySql {
 		if _mysqlDbConn == nil {
 			return errors.New("mysql test db not initialized (set RAINDROP_TEST_DB_URL)")
 		}
@@ -220,13 +226,14 @@ func dropTestWorkerTable(ctx context.Context, dbType string) error {
 
 // updateWorker 更新 Worker
 func updateWorker(ctx context.Context, id int64, code string, timeUnit int, heartbeatTime time.Time) error {
+	tbl := getTestTableName()
 	if _mysqlDbConn != nil {
-		s := "UPDATE `" + tableName + "` SET `code` = ?, `time_unit` = ?, `heartbeat_time` = ? WHERE `id` = ? "
+		s := "UPDATE `" + tbl + "` SET `code` = ?, `time_unit` = ?, `heartbeat_time` = ? WHERE `id` = ? "
 		_, err := _mysqlDbConn.ExecContext(ctx, s, code, timeUnit, heartbeatTime, id)
 		return err
 	}
 	if _pgDbPool != nil {
-		s := `UPDATE "` + tableName + `" SET "code" = $1, "time_unit" = $2, "heartbeat_time" = $3 WHERE "id" = $4 `
+		s := `UPDATE "` + tbl + `" SET "code" = $1, "time_unit" = $2, "heartbeat_time" = $3 WHERE "id" = $4 `
 		_, err := _pgDbPool.Exec(ctx, s, code, timeUnit, heartbeatTime, id)
 		return err
 	}

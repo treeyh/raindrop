@@ -194,16 +194,20 @@ func (m *PostgreSqlDb) QueryFreeWorkers(ctx context.Context, heartbeatTime time.
 		}
 		workers = append(workers, worker)
 	}
+	if err = rows.Err(); err != nil {
+		log.Error(ctx, "query workers fail: "+err.Error(), err)
+		return nil, err
+	}
 
 	return workers, nil
 }
 
-// ActivateWorker 激活启用worker
+// ActivateWorker 激活启用worker（heartbeat_time 统一由数据库 NOW() 生成，消除跨节点时钟偏差叠加）
 func (m *PostgreSqlDb) ActivateWorker(ctx context.Context, id int64, code string, timeUnit int, version int64) (*model.RaindropWorker, error) {
-	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"code\" = $1, \"time_unit\" = $2, \"version\" = \"version\" + 1, \"heartbeat_time\" = $3, \"update_time\" = NOW() WHERE \"id\" = $4 AND \"version\" = $5 AND \"del_flag\" = 2 "
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"code\" = $1, \"time_unit\" = $2, \"version\" = \"version\" + 1, \"heartbeat_time\" = NOW(), \"update_time\" = NOW() WHERE \"id\" = $3 AND \"version\" = $4 AND \"del_flag\" = 2 "
 	now := time.Now()
 
-	result, err := m.client().Exec(ctx, sqlStr, code, timeUnit, now, id, version)
+	result, err := m.client().Exec(ctx, sqlStr, code, timeUnit, id, version)
 	if err != nil {
 		log.Error(ctx, "activate worker fail: "+err.Error(), err)
 		return nil, err
@@ -233,15 +237,15 @@ func (m *PostgreSqlDb) ActivateWorker(ctx context.Context, id int64, code string
 	return worker, nil
 }
 
-// HeartbeatWorker 心跳
+// HeartbeatWorker 心跳（heartbeat_time 统一由数据库 NOW() 生成）
 func (m *PostgreSqlDb) HeartbeatWorker(ctx context.Context, worker *model.RaindropWorker) (*model.RaindropWorker, error) {
 	if worker == nil {
 		return nil, consts.ErrMsgWorkerLeaseLost
 	}
-	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = $1, \"update_time\" = NOW() WHERE \"id\" = $2 AND \"version\" = $3 "
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = NOW(), \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 AND \"del_flag\" = 2 "
 	now := time.Now()
 
-	result, err := m.client().Exec(ctx, sqlStr, now, worker.Id, worker.Version)
+	result, err := m.client().Exec(ctx, sqlStr, worker.Id, worker.Version)
 	if err != nil {
 		log.Error(ctx, "heartbeat worker fail!!!: "+err.Error(), err)
 		return nil, err
@@ -263,12 +267,12 @@ func (m *PostgreSqlDb) HeartbeatWorker(ctx context.Context, worker *model.Raindr
 	return &updated, nil
 }
 
-// ReleaseWorker 优雅释放worker（仅在版本号匹配时重置heartbeat_time为过期时间，保留code以便安全复用）
+// ReleaseWorker 优雅释放worker（仅在版本号匹配且未删除时重置heartbeat_time为过期时间，保留code以便安全复用）
 func (m *PostgreSqlDb) ReleaseWorker(ctx context.Context, worker *model.RaindropWorker) error {
 	if worker == nil {
 		return nil
 	}
-	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = '2023-01-01 00:00:00', \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 "
+	sqlStr := "UPDATE \"" + m.tableName + "\" SET \"version\" = \"version\" + 1, \"heartbeat_time\" = '2023-01-01 00:00:00', \"update_time\" = NOW() WHERE \"id\" = $1 AND \"version\" = $2 AND \"del_flag\" = 2 "
 	if _, err := m.client().Exec(ctx, sqlStr, worker.Id, worker.Version); err != nil {
 		log.Error(ctx, "release worker fail: "+err.Error(), err)
 		return err

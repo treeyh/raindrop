@@ -33,6 +33,7 @@ func TestWorkerHeartbeat(t *testing.T) {
 	dropTestWorkerTable(ctx, conf.DbConfig.DbType)
 
 	raindrop.Init(ctx, conf)
+	defer raindrop.Close(ctx)
 	t.Log(worker.GetWorkerId(ctx))
 	t.Log(worker.GetNowTimeSeq(ctx))
 	if worker.GetWorkerId(ctx) != minWorkerId {
@@ -150,6 +151,7 @@ func TestMultipleGetWorkerIdSameServicePort1(t *testing.T) {
 		t.Fatalf("%s work seq1:%d; seq2:%d error.", t.Name(), seq1, seq2)
 	}
 
+	// 仍在活跃窗口内开启 PriorityEqualCodeWorkId 时不得强抢 w1，应回退到下一个空闲槽位 w2+1
 	conf.PriorityEqualCodeWorkId = true
 	raindrop.Init(ctx, conf)
 
@@ -158,11 +160,25 @@ func TestMultipleGetWorkerIdSameServicePort1(t *testing.T) {
 
 	t.Logf("work1: %d, seq1: %d, work2: %d, seq2: %d, work3: %d, seq3: %d", w1, seq1, w2, seq2, w3, seq3)
 
-	if w1 != w3 {
-		t.Fatalf("%s work w1:%d; w2:%d; w3:%d error.", t.Name(), w1, w2, w3)
+	if w3 != w2+1 {
+		t.Fatalf("%s active w1 must not be hijacked; work w1:%d; w2:%d; w3:%d error.", t.Name(), w1, w2, w3)
 	}
 	if seq2 >= seq3 {
 		t.Fatalf("%s work seq1:%d; seq2:%d; seq3:%d error.", t.Name(), seq1, seq2, seq3)
+	}
+
+	// 将 w1 心跳置为过期后再开启 PriorityEqualCodeWorkId，应优先复用 w1
+	w1Row, err := db.Db.GetWorkerById(ctx, w1)
+	if err != nil {
+		t.Fatalf("%s get w1 error: %v", t.Name(), err)
+	}
+	if err := updateWorker(ctx, w1, w1Row.Code, int(w1Row.TimeUnit), time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("%s expire w1 error: %v", t.Name(), err)
+	}
+	raindrop.Init(ctx, conf)
+	w4 := worker.GetWorkerId(ctx)
+	if w4 != w1 {
+		t.Fatalf("%s expected expired w1=%d reused, got w4=%d", t.Name(), w1, w4)
 	}
 	t.Logf("%s pass.", t.Name())
 }

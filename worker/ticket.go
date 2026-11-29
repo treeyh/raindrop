@@ -39,16 +39,12 @@ func (t *Ticket) Start(ctx context.Context) {
 	}
 }
 
-// calcNowTimeSeq 计算当前时间戳流水
-func calcNowTimeSeq(ctx context.Context) error {
-	currentTimeSeq(ctx)
-	return nil
-}
+var heartbeatInterval = time.Duration(consts.HeartbeatTimeInterval) * time.Second
 
 // startHeartbeat 启动心跳
 func startHeartbeat(ctx context.Context, cancel context.CancelFunc) {
 	defer cancel()
-	ticket := NewTicket(time.Duration(consts.HeartbeatTimeInterval)*time.Second, func(ctx context.Context) error {
+	ticket := NewTicket(heartbeatInterval, func(ctx context.Context) error {
 		err := heartbeat(ctx)
 		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
 			cancel()
@@ -74,7 +70,7 @@ func heartbeat(ctx context.Context) error {
 		log.Error(ctx, err.Error(), err)
 		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
 			workerLeaseValid.Store(false)
-		} else if deadline := workerLeaseDeadline.Load(); deadline > 0 && time.Now().UnixNano() > deadline {
+		} else if isLeaseExpired() {
 			workerLeaseValid.Store(false)
 		}
 		return err
@@ -88,16 +84,22 @@ func heartbeat(ctx context.Context) error {
 	if logLevel <= logger.Debug {
 		log.Debug(ctx, "worker heartbeat worker: "+utils.ToJsonIgnoreError(updated))
 	}
-	if updated.UpdateTime.Unix() > updated.HeartbeatTime.Unix()+consts.HeartbeatTimeInterval ||
-		updated.UpdateTime.Unix() < updated.HeartbeatTime.Unix()-consts.HeartbeatTimeInterval {
+	dbTime := updated.HeartbeatTime
+	if !updated.UpdateTime.IsZero() {
+		dbTime = updated.UpdateTime
+	}
+	nowUnix := time.Now().Unix()
+	if dbTime.Unix() > nowUnix+consts.HeartbeatTimeInterval ||
+		dbTime.Unix() < nowUnix-consts.HeartbeatTimeInterval {
 		log.Error(ctx, consts.ErrMsgDatabaseServerTimeInterval.Error()+". worker:"+utils.ToJsonIgnoreError(updated))
 	}
+	// DB 心跳已成功递增 version，先同步最新实体给 currentWorker，避免并发 Close 时拿着旧 version 释放失败
+	currentWorker.Store(updated)
 	if !workerLeaseValid.Load() {
 		return consts.ErrMsgWorkerLeaseLost
 	}
-	currentWorker.Store(updated)
-	if workerLeaseDeadline.Load() > 0 {
-		workerLeaseDeadline.Store(time.Now().Add(workerLeaseDuration).UnixNano())
+	if workerLeaseDeadline.Load() != nil {
+		setLeaseDeadline(workerLeaseDuration)
 	}
 	return nil
 }

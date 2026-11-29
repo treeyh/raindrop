@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -391,4 +392,45 @@ func TestPostgreSqlHeartbeatWorkerSuccess(t *testing.T) {
 		t.Fatalf("expected updated worker version=11, got %+v", got)
 	}
 }
+
+func TestHeartbeatWorkerEnforcesDelFlag(t *testing.T) {
+	ctx := context.Background()
+
+	// MySQL HeartbeatWorker SQL 必须限定 del_flag = 2
+	var mysqlSQL string
+	b := &fakeSQLBehavior{
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			mysqlSQL = q
+			return fakeSQLResult{rows: 0}, nil
+		},
+	}
+	m := setupFakeMySqlDb(t, b)
+	if _, err := m.HeartbeatWorker(ctx, &model.RaindropWorker{Id: 1, Version: 2}); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if !strings.Contains(mysqlSQL, "`del_flag` = 2") {
+		t.Fatalf("MySQL HeartbeatWorker SQL must enforce del_flag = 2, got: %s", mysqlSQL)
+	}
+
+	// PostgreSQL HeartbeatWorker SQL 必须限定 del_flag = 2
+	var pgSQL string
+	pgClient := &dynamicPgClient{
+		execFn: func(q string) (pgconn.CommandTag, error) {
+			pgSQL = q
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		},
+	}
+	pg := &PostgreSqlDb{conn: pgClient}
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+	pg.InitSql("soc_raindrop_worker")
+	if _, err := pg.HeartbeatWorker(ctx, &model.RaindropWorker{Id: 1, Version: 2}); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected ErrMsgWorkerLeaseLost, got %v", err)
+	}
+	if !strings.Contains(pgSQL, `"del_flag" = 2`) {
+		t.Fatalf("PG HeartbeatWorker SQL must enforce del_flag = 2, got: %s", pgSQL)
+	}
+}
+
 

@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -20,6 +22,8 @@ var (
 	Db IDb
 
 	// Db  *MySqlDb
+
+	dbPoolMu sync.Mutex
 
 	_mysqlDb *sql.DB
 
@@ -97,11 +101,15 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 		return err
 	}
 
-	_ = Close()
+	newImpl := &MySqlDb{db: newDb}
+	newImpl.InitSql(targetTable)
+
+	dbPoolMu.Lock()
+	_ = closePoolsLocked()
 	_mysqlDb = newDb
 	tableName = targetTable
-	Db = &MySqlDb{}
-	Db.InitSql(tableName)
+	Db = newImpl
+	dbPoolMu.Unlock()
 	return nil
 }
 
@@ -128,13 +136,19 @@ func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l l
 		return err
 	}
 
-	_ = Close()
+	newImpl := &PostgreSqlDb{conn: newPool}
+	newImpl.InitSql(targetTable)
+
+	dbPoolMu.Lock()
+	_ = closePoolsLocked()
 	_pgDbPool = newPool
 	tableName = targetTable
-	Db = &PostgreSqlDb{}
-	Db.InitSql(tableName)
+	Db = newImpl
+	dbPoolMu.Unlock()
 	return nil
 }
+
+var libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
 
 func normalizePostgresURL(raw string) string {
 	dbUrl := strings.TrimSpace(raw)
@@ -145,8 +159,8 @@ func normalizePostgresURL(raw string) string {
 	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
 		return dbUrl
 	}
-	// libpq key=value 格式（不含 @）原样透传；其余兼容无 scheme 前缀的历史写法
-	if strings.Contains(dbUrl, "=") && !strings.Contains(dbUrl, "@") {
+	// libpq key=value 格式（以合法参数名=开头，兼容密码含 @ 的场景）原样透传；其余兼容无 scheme 前缀的历史写法
+	if libpqKeyPrefixPattern.MatchString(dbUrl) {
 		return dbUrl
 	}
 	return "postgres://" + dbUrl
@@ -156,8 +170,14 @@ func InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
 	return Db.InitTableWorkers(ctx, beginId, endId)
 }
 
-// Close 关闭数据库连接池（幂等）
+// Close 关闭数据库连接池（幂等、并发安全）
 func Close() error {
+	dbPoolMu.Lock()
+	defer dbPoolMu.Unlock()
+	return closePoolsLocked()
+}
+
+func closePoolsLocked() error {
 	var err error
 	if _mysqlDb != nil {
 		err = _mysqlDb.Close()

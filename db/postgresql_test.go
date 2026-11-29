@@ -182,6 +182,11 @@ func TestNormalizePostgresURL(t *testing.T) {
 			want: "host=127.0.0.1 port=5432 user=proot dbname=test sslmode=disable",
 		},
 		{
+			name: "libpq key-value DSN with at-sign in password preserved",
+			in:   "host=127.0.0.1 port=5432 user=proot password=p@ssword dbname=test sslmode=disable",
+			want: "host=127.0.0.1 port=5432 user=proot password=p@ssword dbname=test sslmode=disable",
+		},
+		{
 			name: "empty string",
 			in:   "   ",
 			want: "",
@@ -243,6 +248,7 @@ type fakePgRows struct {
 	workers []model.RaindropWorker
 	idx     int
 	scanErr error
+	rowsErr error
 	closed  bool
 }
 
@@ -271,6 +277,8 @@ func (r *fakePgRows) Scan(dest ...any) error {
 }
 
 func (r *fakePgRows) Close() { r.closed = true }
+
+func (r *fakePgRows) Err() error { return r.rowsErr }
 
 type fakePgTx struct {
 	pgx.Tx
@@ -650,6 +658,59 @@ func TestPostgreSqlActivateWorkerDelFlagAndReadbackContract(t *testing.T) {
 	}
 	if aw == nil || aw.Id != 4 || aw.Version != 7 {
 		t.Fatalf("expected fallback activated worker (id=4, version=7), got %+v", aw)
+	}
+}
+
+func TestPostgreSqlUsesDbNowAndDelFlagAndRowsErr(t *testing.T) {
+	ctx := context.Background()
+	var execSQLs []string
+	rowsIterErr := errors.New("stream interrupted")
+
+	client := &dynamicPgClient{
+		execFn: func(q string) (pgconn.CommandTag, error) {
+			execSQLs = append(execSQLs, q)
+			return pgconn.NewCommandTag("UPDATE 1"), nil
+		},
+		queryFn: func(string) (pgx.Rows, error) {
+			return &fakePgRows{
+				workers: []model.RaindropWorker{{Id: 1, Version: 1, DelFlag: 2}},
+				rowsErr: rowsIterErr,
+			}, nil
+		},
+		queryRowFn: func(string) pgx.Row {
+			return fakePgRow{err: errors.New("skip readback")}
+		},
+	}
+	pg := &PostgreSqlDb{conn: client}
+	prevLog := log
+	log = logger.New(silentWriter{}, logger.Error, false)
+	t.Cleanup(func() { log = prevLog })
+	pg.InitSql("soc_raindrop_worker")
+
+	if _, err := pg.ActivateWorker(ctx, 4, "pg-node", int(consts.TimeUnitSecond), 6); err != nil {
+		t.Fatalf("ActivateWorker failed: %v", err)
+	}
+	if _, err := pg.HeartbeatWorker(ctx, &model.RaindropWorker{Id: 4, Version: 7}); err != nil {
+		t.Fatalf("HeartbeatWorker failed: %v", err)
+	}
+	if err := pg.ReleaseWorker(ctx, &model.RaindropWorker{Id: 4, Version: 8}); err != nil {
+		t.Fatalf("ReleaseWorker failed: %v", err)
+	}
+	if len(execSQLs) != 3 {
+		t.Fatalf("expected 3 UPDATE statements, got %d", len(execSQLs))
+	}
+	if !strings.Contains(execSQLs[0], `"heartbeat_time" = NOW()`) {
+		t.Fatalf("PG ActivateWorker must use DB NOW() for heartbeat_time, got: %s", execSQLs[0])
+	}
+	if !strings.Contains(execSQLs[1], `"heartbeat_time" = NOW()`) {
+		t.Fatalf("PG HeartbeatWorker must use DB NOW() for heartbeat_time, got: %s", execSQLs[1])
+	}
+	if !strings.Contains(execSQLs[2], `"del_flag" = 2`) {
+		t.Fatalf("PG ReleaseWorker must enforce del_flag = 2, got: %s", execSQLs[2])
+	}
+
+	if _, err := pg.QueryFreeWorkers(ctx, time.Now()); !errors.Is(err, rowsIterErr) {
+		t.Fatalf("PG QueryFreeWorkers must return rows.Err(), got: %v", err)
 	}
 }
 

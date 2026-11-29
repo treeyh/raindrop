@@ -103,7 +103,8 @@ func batchNewId(ctx context.Context, t *testing.T, index int, logFlag bool) {
 	for i := 0; i < 10000000; i++ {
 		id, err := raindrop.NewId()
 		if err != nil {
-			t.Fatalf("%s newId get fail. %s", t.Name(), err.Error())
+			t.Errorf("%s newId get fail. %s", t.Name(), err.Error())
+			return
 		}
 		if _, ok := idMap[id]; ok {
 			t.Errorf("%s duplicate id generated: %d", t.Name(), id)

@@ -552,6 +552,108 @@ func TestMySqlActivateWorkerDelFlagAndReadbackContract(t *testing.T) {
 	}
 }
 
+type errAfterOneRowSQLRows struct {
+	returned bool
+	nextErr  error
+}
+
+func (r *errAfterOneRowSQLRows) Columns() []string {
+	return []string{"id", "code", "time_unit", "heartbeat_time", "create_time", "update_time", "version", "del_flag"}
+}
+func (r *errAfterOneRowSQLRows) Close() error { return nil }
+func (r *errAfterOneRowSQLRows) Next(dest []driver.Value) error {
+	if !r.returned {
+		r.returned = true
+		now := time.Now()
+		copy(dest, []driver.Value{int64(1), "c", int64(2), now, now, now, int64(1), int64(2)})
+		return nil
+	}
+	return r.nextErr
+}
+
+func TestMySqlUsesDbNowAndDelFlagAndRowsErrAndPoolBinding(t *testing.T) {
+	ctx := context.Background()
+	var execSQLs []string
+	rowsIterErr := errors.New("mysql stream broken")
+
+	b := &fakeSQLBehavior{
+		execFn: func(q string, _ []driver.NamedValue) (driver.Result, error) {
+			execSQLs = append(execSQLs, q)
+			return fakeSQLResult{rows: 1}, nil
+		},
+		queryFn: func(q string, _ []driver.NamedValue) (driver.Rows, error) {
+			if strings.Contains(q, "`heartbeat_time` < ?") {
+				return &errAfterOneRowSQLRows{nextErr: rowsIterErr}, nil
+			}
+			return nil, errors.New("skip readback")
+		},
+	}
+
+	fakeDriverOnce.Do(func() {
+		sql.Register("raindrop_fake_mysql", fakeSQLDriver{})
+	})
+	fakeBehaviorMu.Lock()
+	fakeBehavior = b
+	fakeBehaviorMu.Unlock()
+
+	prevMysql := _mysqlDb
+	prevPg := _pgDbPool
+	prevDb := Db
+	prevLog := log
+	prevTable := tableName
+	t.Cleanup(func() {
+		_ = Close()
+		_mysqlDb = prevMysql
+		_pgDbPool = prevPg
+		Db = prevDb
+		log = prevLog
+		tableName = prevTable
+	})
+
+	silent := logger.New(silentWriter{}, logger.Error, false)
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType: "raindrop_fake_mysql",
+		DbUrl:  "dsn",
+	}, silent); err != nil {
+		t.Fatalf("InitMySqlDb failed: %v", err)
+	}
+	m, ok := Db.(*MySqlDb)
+	if !ok {
+		t.Fatalf("expected *MySqlDb, got %T", Db)
+	}
+
+	// 验证 MySqlDb 实例绑定了自己的 *sql.DB，不依赖全局 _mysqlDb（全局被置 nil 也不应空指针 panic）
+	boundPool := _mysqlDb
+	_mysqlDb = nil
+	t.Cleanup(func() { _ = boundPool.Close() })
+
+	if _, err := m.ActivateWorker(ctx, 3, "node-1", int(consts.TimeUnitSecond), 4); err != nil {
+		t.Fatalf("ActivateWorker failed: %v", err)
+	}
+	if _, err := m.HeartbeatWorker(ctx, &model.RaindropWorker{Id: 3, Version: 5}); err != nil {
+		t.Fatalf("HeartbeatWorker failed: %v", err)
+	}
+	if err := m.ReleaseWorker(ctx, &model.RaindropWorker{Id: 3, Version: 6}); err != nil {
+		t.Fatalf("ReleaseWorker failed: %v", err)
+	}
+	if len(execSQLs) != 3 {
+		t.Fatalf("expected 3 UPDATE statements, got %d", len(execSQLs))
+	}
+	if !strings.Contains(execSQLs[0], "`heartbeat_time` = NOW()") {
+		t.Fatalf("MySQL ActivateWorker must use DB NOW() for heartbeat_time, got: %s", execSQLs[0])
+	}
+	if !strings.Contains(execSQLs[1], "`heartbeat_time` = NOW()") {
+		t.Fatalf("MySQL HeartbeatWorker must use DB NOW() for heartbeat_time, got: %s", execSQLs[1])
+	}
+	if !strings.Contains(execSQLs[2], "`del_flag` = 2") {
+		t.Fatalf("MySQL ReleaseWorker must enforce del_flag = 2, got: %s", execSQLs[2])
+	}
+
+	if _, err := m.QueryFreeWorkers(ctx, time.Now()); !errors.Is(err, rowsIterErr) {
+		t.Fatalf("MySQL QueryFreeWorkers must return rows.Err(), got: %v", err)
+	}
+}
+
 
 
 

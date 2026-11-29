@@ -19,7 +19,9 @@ import (
 var (
 	log logger.ILogger
 
-	dsnPasswordPattern = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
+	dsnPasswordPattern    = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
+	libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
+	urlQueryKeyPattern    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)
 )
 
 // Init 初始化
@@ -33,6 +35,8 @@ func Init(ctx context.Context, conf config.RainDropConfig) {
 		log.Fatal(ctx, "config check fail: "+err.Error(), err)
 	}
 	log.Debug(ctx, "check config over.")
+	// 重复 Init 切换连接池前先停止已有后台心跳协程，避免旧心跳与 initDb 并发读写全局 DB 连接池
+	worker.StopHeartbeat()
 	err = initDb(ctx, conf)
 	if err != nil {
 		log.Fatal(ctx, "init db fail: "+err.Error(), err)
@@ -103,10 +107,17 @@ func maskDbUrl(raw string) string {
 	if schemeIdx := strings.Index(s, "://"); schemeIdx >= 0 {
 		prefix = s[:schemeIdx+3]
 		rest = s[schemeIdx+3:]
+	} else if libpqKeyPrefixPattern.MatchString(s) {
+		return dsnPasswordPattern.ReplaceAllString(s, "${1}******")
 	}
 	authority := rest
-	if qIdx := strings.Index(rest, "?"); qIdx >= 0 {
-		authority = rest[:qIdx]
+	if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
+		beforeQ := rest[:lastQ]
+		afterQ := rest[lastQ+1:]
+		if (strings.Contains(beforeQ, "@") || strings.Contains(beforeQ, "/")) &&
+			(afterQ == "" || urlQueryKeyPattern.MatchString(afterQ)) {
+			authority = beforeQ
+		}
 	}
 	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
 		userInfo := rest[:atIdx]

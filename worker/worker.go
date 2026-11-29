@@ -35,14 +35,15 @@ var (
 	// nowUnixMilli 当前毫秒时间获取函数（默认直读系统时钟，测试可替换）
 	nowUnixMilli = func() int64 { return time.Now().UnixMilli() }
 
-	// bgTasksLock 保护后台心跳协程取消函数，避免重复 Init 泄漏 goroutine
+	// bgTasksLock 保护后台心跳协程取消函数与退出通道，避免重复 Init 泄漏 goroutine 或 Close 未等待在途心跳
 	bgTasksLock sync.Mutex
 	bgCancel    context.CancelFunc
+	bgDone      chan struct{}
 
 	// workerLeaseValid 标记当前 worker 租约是否有效
 	workerLeaseValid atomic.Bool
-	// workerLeaseDeadline 租约截止时间（UnixNano），0 表示不限期（如 SkipHeartbeat 模式）
-	workerLeaseDeadline atomic.Int64
+	// workerLeaseDeadline 租约单调时钟截止时间（nil 表示不限期，如 SkipHeartbeat 模式）
+	workerLeaseDeadline atomic.Pointer[time.Time]
 
 	// idMode id模式
 	idMode   string
@@ -109,52 +110,65 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 		log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
 		return consts.ErrMsgWorkersNotAvailable
 	}
+	stopBackgroundTasks()
 	currentWorker.Store(w)
+	workerCode = w.Code
 
 	initParams(ctx, conf)
-
-	err = calcNowTimeSeq(ctx)
-	if err != nil {
-		workerLeaseValid.Store(false)
-		workerLeaseDeadline.Store(0)
-		return err
-	}
+	currentTimeSeq(ctx)
 
 	workerLeaseValid.Store(true)
-	stopBackgroundTasks()
 
 	if s, ok := ctx.Value(consts.ProjectName).(string); ok && s == consts.SkipHeartbeat {
 		// 支持单元测试，跳过启动心跳线程
-		workerLeaseDeadline.Store(0)
+		setLeaseDeadline(0)
 		return nil
 	}
 
-	workerLeaseDeadline.Store(time.Now().Add(workerLeaseDuration).UnixNano())
-	hbCtx, cancel := context.WithCancel(ctx)
+	setLeaseDeadline(workerLeaseDuration)
+	// 脱离调用方启动 ctx 的超时/取消，保留上下文值用于日志追踪；后台协程生命周期由 Close / 重复 Init 管理
+	hbCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	doneCh := make(chan struct{})
 	bgTasksLock.Lock()
 	bgCancel = cancel
+	bgDone = doneCh
 	bgTasksLock.Unlock()
-	go startHeartbeat(hbCtx, cancel)
+	go func() {
+		defer close(doneCh)
+		startHeartbeat(hbCtx, cancel)
+	}()
 
 	return nil
 }
 
+// StopHeartbeat 停止并等待当前后台心跳协程退出（不主动释放 DB 槽位），用于重复初始化切换连接池前消除竞态
+func StopHeartbeat() {
+	stopBackgroundTasks()
+}
+
 func stopBackgroundTasks() {
 	bgTasksLock.Lock()
-	defer bgTasksLock.Unlock()
-	if bgCancel != nil {
-		bgCancel()
-		bgCancel = nil
+	cancel := bgCancel
+	done := bgDone
+	bgCancel = nil
+	bgDone = nil
+	bgTasksLock.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
-// Close 优雅关闭 worker：立即停止发号与后台心跳；在毫秒/秒粒度下等待跨过当前时间片后主动释放 DB 槽位
+// Close 优雅关闭 worker：立即停止发号与后台心跳，等待在途心跳和发号排空；在毫秒/秒粒度下跨过当前时间片后主动释放 DB 槽位
 func Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	workerLeaseValid.Store(false)
-	workerLeaseDeadline.Store(0)
+	setLeaseDeadline(0)
 	stopBackgroundTasks()
 
 	w := currentWorker.Swap(nil)
@@ -162,9 +176,15 @@ func Close(ctx context.Context) error {
 		return nil
 	}
 
-	// 排空已进入临界区的 NewId 调用
+	// 排空已进入临界区的 NewId 与 NewIdByCode 调用
 	newIdLock.Lock()
 	newIdLock.Unlock()
+	codeStates.Range(func(_, v any) bool {
+		st := v.(*codeState)
+		st.mu.Lock()
+		st.mu.Unlock()
+		return true
+	})
 
 	// 仅在毫秒/秒粒度下跨过当前时间片后主动释放槽位；粗粒度由自然窗口保障唯一性
 	if timeUnit == consts.TimeUnitMillisecond || timeUnit == consts.TimeUnitSecond {
@@ -192,7 +212,7 @@ func waitNextTimeSliceForRelease(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if currentTimeSeq(ctx) != closeSeq {
+		if currentTimeSeq(ctx) > closeSeq {
 			return nil
 		}
 		timer.Reset(sleepInterval)
@@ -207,11 +227,25 @@ func GetWorkerId(ctx context.Context) int64 {
 	return 0
 }
 
+func setLeaseDeadline(d time.Duration) {
+	if d <= 0 {
+		workerLeaseDeadline.Store(nil)
+		return
+	}
+	deadline := time.Now().Add(d)
+	workerLeaseDeadline.Store(&deadline)
+}
+
+func isLeaseExpired() bool {
+	deadline := workerLeaseDeadline.Load()
+	return deadline != nil && time.Until(*deadline) <= 0
+}
+
 func checkWorkerLease() error {
 	if !workerLeaseValid.Load() {
 		return consts.ErrMsgWorkerLeaseLost
 	}
-	if deadline := workerLeaseDeadline.Load(); deadline > 0 && time.Now().UnixNano() > deadline {
+	if isLeaseExpired() {
 		workerLeaseValid.Store(false)
 		return consts.ErrMsgWorkerLeaseLost
 	}
@@ -292,21 +326,31 @@ func calcHeartbeatMaxTime(now time.Time, unit consts.TimeUnit) time.Time {
 }
 
 func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code string) (*model.RaindropWorker, error) {
-	heartbeatMaxTime := calcHeartbeatMaxTime(time.Now(), conf.TimeUnit)
+	dbNow, err := db.Db.GetNowTime(ctx)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return nil, err
+	}
+	heartbeatMaxTime := calcHeartbeatMaxTime(dbNow, conf.TimeUnit)
 
 	if conf.PriorityEqualCodeWorkId && (conf.TimeUnit == consts.TimeUnitMillisecond || conf.TimeUnit == consts.TimeUnitSecond) {
 		w, e := db.Db.GetBeforeWorker(ctx, code)
 		if e != nil {
 			return nil, e
 		}
-		if w != nil && w.HeartbeatTime.Before(heartbeatMaxTime) {
-			w, e = db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
-			if w != nil {
-				return w, nil
+		if w != nil && w.Id >= conf.ServiceMinWorkId && w.Id <= conf.ServiceMaxWorkId {
+			if w.HeartbeatTime.Before(heartbeatMaxTime) {
+				w, e = db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
+				if e != nil {
+					return nil, e
+				}
+				if w != nil {
+					return w, nil
+				}
+			} else {
+				log.Warn(ctx, fmt.Sprintf("before worker %d for code %s is still within active lease window (heartbeat_time=%s), fallback to free workers",
+					w.Id, code, w.HeartbeatTime))
 			}
-		} else if w != nil {
-			log.Warn(ctx, fmt.Sprintf("before worker %d for code %s is still within active lease window (heartbeat_time=%s), fallback to free workers",
-				w.Id, code, w.HeartbeatTime))
 		}
 	}
 
@@ -320,9 +364,15 @@ func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code st
 	}
 
 	for _, w := range workers {
+		if w.Id < conf.ServiceMinWorkId || w.Id > conf.ServiceMaxWorkId {
+			continue
+		}
 		w2, e := db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
+		if e != nil {
+			return nil, e
+		}
 		if w2 != nil {
-			return w2, e
+			return w2, nil
 		}
 	}
 	return nil, consts.ErrMsgWorkersNotAvailable
@@ -335,8 +385,7 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 		log.Error(ctx, "get local ip fail: "+err.Error(), err)
 		return nil, err
 	}
-	timeUnit = conf.TimeUnit
-	workerCode = ip + "#" + strconv.Itoa(conf.ServicePort) + "#" + strconv.Itoa(int(timeUnit)) + "#" + utils.GetFirstMacAddr()
+	code := ip + "#" + strconv.Itoa(conf.ServicePort) + "#" + strconv.Itoa(int(conf.TimeUnit)) + "#" + utils.GetFirstMacAddr()
 
 	waitCtx := ctx
 	var cancel context.CancelFunc
@@ -355,7 +404,7 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 	}
 
 	for {
-		w, err := activateWorkerOnce(waitCtx, conf, workerCode)
+		w, err := activateWorkerOnce(waitCtx, conf, code)
 		if w != nil {
 			return w, err
 		}
@@ -367,7 +416,7 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 			return nil, consts.ErrMsgWorkersNotAvailable
 		}
 
-		log.Warn(ctx, fmt.Sprintf("no available worker for code %s, retrying in %s", workerCode, retryInterval))
+		log.Warn(ctx, fmt.Sprintf("no available worker for code %s, retrying in %s", code, retryInterval))
 		timer := time.NewTimer(retryInterval)
 		select {
 		case <-waitCtx.Done():
@@ -423,11 +472,11 @@ func waitNextTimeSeq(ctx context.Context, lastTimeSeq int64, code string, seq in
 }
 
 func NewId(ctx context.Context) (int64, error) {
+	newIdLock.Lock()
+	defer newIdLock.Unlock()
 	if err := checkWorkerLease(); err != nil {
 		return 0, err
 	}
-	newIdLock.Lock()
-	defer newIdLock.Unlock()
 
 	timeBackValue := timeBackBitValue.Load()
 	timestamp := currentTimeSeq(ctx)
@@ -483,12 +532,12 @@ func NewId(ctx context.Context) (int64, error) {
 }
 
 func NewIdByCode(ctx context.Context, code string) (int64, error) {
-	if err := checkWorkerLease(); err != nil {
-		return 0, err
-	}
 	st := getCodeState(code)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	if err := checkWorkerLease(); err != nil {
+		return 0, err
+	}
 
 	timeBackValue := st.timeBackValue
 	timestamp := currentTimeSeq(ctx)
