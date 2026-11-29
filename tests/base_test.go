@@ -10,6 +10,7 @@ import (
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/logger"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -182,13 +183,15 @@ func initTestMySqlDb(ctx context.Context) error {
 	return nil
 }
 
+var testLibpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
+
 // initTestPostgreSqlDb 初始化PostgreSql
 func initTestPostgreSqlDb(ctx context.Context) error {
 	dbConfig := getTestConfig()
 	var err error
 	dbUrl := strings.TrimSpace(dbConfig.DbUrl)
 	lower := strings.ToLower(dbUrl)
-	if dbUrl != "" && !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") && !(strings.Contains(dbUrl, "=") && !strings.Contains(dbUrl, "@")) {
+	if dbUrl != "" && !strings.HasPrefix(lower, "postgres://") && !strings.HasPrefix(lower, "postgresql://") && !testLibpqKeyPrefixPattern.MatchString(dbUrl) {
 		dbUrl = "postgres://" + dbUrl
 	}
 	_pgDbPool, err = pgxpool.New(ctx, dbUrl)
@@ -208,19 +211,18 @@ func initTestPostgreSqlDb(ctx context.Context) error {
 // dropTestWorkerTable 删除表
 func dropTestWorkerTable(ctx context.Context, dbType string) error {
 	tbl := getTestTableName()
-	s := "DROP TABLE IF EXISTS " + tbl + ";"
 
 	if strings.ToLower(strings.TrimSpace(dbType)) == consts.DbTypeMySql {
 		if _mysqlDbConn == nil {
 			return errors.New("mysql test db not initialized (set RAINDROP_TEST_DB_URL)")
 		}
-		_, err := _mysqlDbConn.ExecContext(ctx, s)
+		_, err := _mysqlDbConn.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"`;")
 		return err
 	}
 	if _pgDbPool == nil {
 		return errors.New("postgresql test db not initialized (set RAINDROP_TEST_DB_URL)")
 	}
-	_, err := _pgDbPool.Exec(ctx, s)
+	_, err := _pgDbPool.Exec(ctx, `DROP TABLE IF EXISTS "`+tbl+`";`)
 	return err
 }
 

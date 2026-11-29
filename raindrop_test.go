@@ -478,6 +478,31 @@ func TestMaskDbUrl(t *testing.T) {
 			in:   "host=::1 port=5432 user=proot password=p@ssword dbname=test sslmode=disable",
 			want: "host=::1 port=5432 user=proot password=****** dbname=test sslmode=disable",
 		},
+		{
+			name: "libpq key-value with ampersand in password",
+			in:   "host=127.0.0.1 port=5432 user=pg_user password=My&Secret99 dbname=testdb",
+			want: "host=127.0.0.1 port=5432 user=pg_user password=****** dbname=testdb",
+		},
+		{
+			name: "libpq key-value with backslash-escaped space in password",
+			in:   `host=127.0.0.1 user=pg_user password=my\ secret dbname=testdb`,
+			want: "host=127.0.0.1 user=pg_user password=****** dbname=testdb",
+		},
+		{
+			name: "query-less mysql dsn with slash and key-value in password",
+			in:   "dev_user:a/b?k=v@tcp(127.0.0.1:3306)/testdb",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb",
+		},
+		{
+			name: "query-less mysql dsn with at-sign and key-value in password",
+			in:   "dev_user:a@b?k=v@tcp(127.0.0.1:3306)/testdb",
+			want: "dev_user:******@tcp(127.0.0.1:3306)/testdb",
+		},
+		{
+			name: "query-less postgres url with slash and key-value in password",
+			in:   "postgres://pg_user:a/b?k=v@127.0.0.1:5432/testdb",
+			want: "postgres://pg_user:******@127.0.0.1:5432/testdb",
+		},
 	}
 
 	for _, tc := range cases {
@@ -501,7 +526,7 @@ func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
 	db.Db = &stubRaindropDb{worker: &model.RaindropWorker{Id: 5, Version: 1, DelFlag: 2}}
 	conf := config.RainDropConfig{
 		IdMode:           consts.IdModeSnowflake,
-		DbConfig:         config.RainDropDbConfig{DbType: consts.DbTypePostgreSQL, DbUrl: "postgres://user:pass@127.0.0.1:1/db?connect_timeout=1"},
+		DbConfig:         config.RainDropDbConfig{DbType: consts.DbTypeMySql, DbUrl: "user:pass@tcp(127.0.0.1:1)/db?timeout=50ms"},
 		Logger:           logger.New(noopLogWriter{}, logger.Error, false),
 		ServicePort:      8080,
 		TimeUnit:         consts.TimeUnitSecond,
@@ -518,12 +543,15 @@ func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
 	if err := worker.Init(context.Background(), conf); err != nil {
 		t.Fatalf("worker.Init failed: %v", err)
 	}
+	if _, err := NewId(); err != nil {
+		t.Fatalf("NewId should succeed before re-Init, got %v", err)
+	}
 	if runtime.NumGoroutine() <= baseGoroutines {
 		t.Fatalf("expected heartbeat goroutine running after worker.Init: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 	}
 
 	// 再次调用 raindrop.Init（连不上端口 1 会在 initDb 触发 Fatal/panic），
-	// 但在此之前必须已经调用 worker.StopHeartbeat() 停止并等待旧心跳协程退出
+	// 但在此之前必须已经调用 worker.StopHeartbeat() 停止旧心跳协程并使旧租约失效
 	didPanic := false
 	func() {
 		defer func() {
@@ -536,10 +564,13 @@ func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
 	if !didPanic {
 		t.Fatal("expected Init to panic on unreachable DB port")
 	}
+	if _, err := NewId(); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("expected NewId to fail with ErrMsgWorkerLeaseLost after StopHeartbeat, got %v", err)
+	}
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		runtime.GC()
-		if runtime.NumGoroutine() <= baseGoroutines+1 {
+		if runtime.NumGoroutine() <= baseGoroutines {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)

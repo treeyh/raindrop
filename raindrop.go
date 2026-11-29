@@ -20,8 +20,10 @@ var (
 	log logger.ILogger
 
 	dsnPasswordPattern    = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
+	libpqPasswordPattern  = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
 	libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*=`)
 	urlQueryKeyPattern    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)
+	mysqlHostAddrPattern  = regexp.MustCompile(`@[a-zA-Z0-9_-]*\([^)]*\)/`)
 )
 
 // Init 初始化
@@ -108,24 +110,56 @@ func maskDbUrl(raw string) string {
 		prefix = s[:schemeIdx+3]
 		rest = s[schemeIdx+3:]
 	} else if libpqKeyPrefixPattern.MatchString(s) {
-		return dsnPasswordPattern.ReplaceAllString(s, "${1}******")
+		// PostgreSQL libpq key=value 格式：未加引号的值仅按空白截断，不被 '&' 分隔，且支持反斜杠转义空格
+		return libpqPasswordPattern.ReplaceAllString(s, "${1}******")
 	}
-	authority := rest
-	if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
-		beforeQ := rest[:lastQ]
-		afterQ := rest[lastQ+1:]
-		if (strings.Contains(beforeQ, "@") || strings.Contains(beforeQ, "/")) &&
-			(afterQ == "" || urlQueryKeyPattern.MatchString(afterQ)) {
-			authority = beforeQ
+
+	atIdx := -1
+	if prefix == "" {
+		// MySQL DSN 协议包装形式（@tcp(...)/、@unix(...)/、@(...)/）可直接精准定位主机分隔符 '@'
+		if locs := mysqlHostAddrPattern.FindAllStringIndex(rest, -1); len(locs) > 0 {
+			atIdx = locs[len(locs)-1][0]
 		}
 	}
-	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
+	if atIdx < 0 {
+		authority := rest
+		if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
+			beforeQ := rest[:lastQ]
+			afterQ := rest[lastQ+1:]
+			if isUrlQueryBoundary(beforeQ, afterQ) {
+				authority = beforeQ
+			}
+		}
+		atIdx = strings.LastIndex(authority, "@")
+	}
+	if atIdx >= 0 {
 		userInfo := rest[:atIdx]
 		if colonIdx := strings.Index(userInfo, ":"); colonIdx >= 0 {
 			rest = userInfo[:colonIdx+1] + "******" + rest[atIdx:]
 		}
 	}
 	return dsnPasswordPattern.ReplaceAllString(prefix+rest, "${1}******")
+}
+
+func isUrlQueryBoundary(beforeQ, afterQ string) bool {
+	if !strings.Contains(beforeQ, "@") && !strings.Contains(beforeQ, "/") {
+		return false
+	}
+	if afterQ == "" {
+		return true
+	}
+	if !urlQueryKeyPattern.MatchString(afterQ) {
+		return false
+	}
+	// 若首个参数内出现 "@.../"（如无 query 的密码含 "?k=v@host/db"），说明 '?' 位于密码内部而非 query 边界
+	firstParam := afterQ
+	if ampIdx := strings.Index(firstParam, "&"); ampIdx >= 0 {
+		firstParam = firstParam[:ampIdx]
+	}
+	if atIdx := strings.Index(firstParam, "@"); atIdx >= 0 && strings.Contains(firstParam[atIdx+1:], "/") {
+		return false
+	}
+	return true
 }
 
 // initDb 初始化数据库

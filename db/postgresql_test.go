@@ -618,7 +618,9 @@ func TestPostgreSqlReleaseWorker(t *testing.T) {
 	if err := pg.ReleaseWorker(ctx, &model.RaindropWorker{Id: 4, Version: 7}); err != nil {
 		t.Fatalf("ReleaseWorker failed: %v", err)
 	}
-	if !strings.Contains(lastSQL, "'2023-01-01 00:00:00'") || !strings.Contains(lastSQL, `"version" = $2`) {
+	if !strings.Contains(lastSQL, "NOW() - INTERVAL '60 seconds'") ||
+		!strings.Contains(lastSQL, `"update_time" = NOW()`) ||
+		!strings.Contains(lastSQL, `"version" = $2`) {
 		t.Fatalf("unexpected PG release SQL: %s", lastSQL)
 	}
 

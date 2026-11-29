@@ -11,7 +11,8 @@ import (
 	"github.com/treeyh/raindrop/logger"
 )
 
-var validTableNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)
+// 表名上限 51 字符，确保 PostgreSQL 自动创建的 idx_<tableName>_hb_time 索引名不超过 63 字节 NAMEDATALEN 上限
+var validTableNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,50}$`)
 
 // ValidateTableName 校验自定义表名是否为合法 SQL 标识符（空值表示使用默认表名）
 func ValidateTableName(tableName string) error {
@@ -19,7 +20,7 @@ func ValidateTableName(tableName string) error {
 		return nil
 	}
 	if !validTableNamePattern.MatchString(tableName) {
-		return errors.New("invalid TableName: must match ^[a-zA-Z_][a-zA-Z0-9_]{0,63}$")
+		return errors.New("invalid TableName: must match ^[a-zA-Z_][a-zA-Z0-9_]{0,50}$")
 	}
 	return nil
 }

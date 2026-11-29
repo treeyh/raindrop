@@ -95,7 +95,7 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 	newDb.SetMaxOpenConns(consts.DbMaxOpenConns)
 	newDb.SetMaxIdleConns(consts.DbMaxIdleConns)
 
-	if err = newDb.Ping(); err != nil {
+	if err = newDb.PingContext(ctx); err != nil {
 		_ = newDb.Close()
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err

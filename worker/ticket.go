@@ -39,7 +39,10 @@ func (t *Ticket) Start(ctx context.Context) {
 	}
 }
 
-var heartbeatInterval = time.Duration(consts.HeartbeatTimeInterval) * time.Second
+var (
+	heartbeatInterval = time.Duration(consts.HeartbeatTimeInterval) * time.Second
+	heartbeatTimeout  = time.Duration(consts.HeartbeatTimeInterval) * time.Second
+)
 
 // startHeartbeat 启动心跳
 func startHeartbeat(ctx context.Context, cancel context.CancelFunc) {
@@ -64,13 +67,20 @@ func heartbeat(ctx context.Context) error {
 		return consts.ErrMsgWorkerLeaseLost
 	}
 
+	// 单调时钟起点必须在发起 DB 心跳之前记录，防止慢心跳/停顿将本地租约延展超过 DB 120s 回收窗口
+	reqStart := time.Now()
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if heartbeatTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(ctx, heartbeatTimeout)
+		defer cancel()
+	}
+
 	log.Info(ctx, "worker heartbeat. workerId: "+strconv.FormatInt(w.Id, 10))
-	updated, err := db.Db.HeartbeatWorker(ctx, w)
+	updated, err := db.Db.HeartbeatWorker(reqCtx, w)
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
-		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
-			workerLeaseValid.Store(false)
-		} else if isLeaseExpired() {
+		if errors.Is(err, consts.ErrMsgWorkerLeaseLost) || isLeaseExpired() {
 			workerLeaseValid.Store(false)
 		}
 		return err
@@ -99,7 +109,12 @@ func heartbeat(ctx context.Context) error {
 		return consts.ErrMsgWorkerLeaseLost
 	}
 	if workerLeaseDeadline.Load() != nil {
-		setLeaseDeadline(workerLeaseDuration)
+		newDeadline := reqStart.Add(workerLeaseDuration)
+		if isLeaseExpired() || time.Until(newDeadline) <= 0 {
+			workerLeaseValid.Store(false)
+			return consts.ErrMsgWorkerLeaseLost
+		}
+		setLeaseDeadlineAt(newDeadline)
 	}
 	return nil
 }

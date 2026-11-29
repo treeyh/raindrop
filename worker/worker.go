@@ -18,15 +18,14 @@ import (
 )
 
 const (
-	// workerLeaseDuration 节点租约安全有效期（空闲回收阈值 4 个心跳周期扣除 1 个时钟误差周期）
-	workerLeaseDuration = time.Duration(consts.HeartbeatTimeInterval*3) * time.Second
-
 	// defaultWorkerActivateRetryInterval 启动无空闲 worker 时的默认重试间隔
 	defaultWorkerActivateRetryInterval = 2 * time.Second
 )
 
 var (
-	workerCode    string
+	// workerLeaseDuration 节点租约安全有效期（空闲回收阈值 4 个心跳周期扣除 1 个安全缓冲周期）
+	workerLeaseDuration = time.Duration(consts.HeartbeatTimeInterval*3) * time.Second
+	workerCode          string
 	timeUnit      consts.TimeUnit
 	logLevel      logger.LogLevel
 	log           logger.ILogger
@@ -48,8 +47,12 @@ var (
 	// idMode id模式
 	idMode   string
 	workerId int64
-	// timeBackInitValue 时间回拨初始值
-	timeBackInitValue int64
+	// timeBackInitValue 时间回拨初始值（原子读，避免并发 Init 与 NewIdByCode 竞态）
+	timeBackInitValue atomic.Int64
+	// timeBackFlipped 标记当前租约周期内是否发生过时钟回拨翻转
+	timeBackFlipped atomic.Bool
+	// maxIssuedTimeSeq 当前租约周期内已发出的最大时间片，停机主动释放前必须严格跨过该时间片
+	maxIssuedTimeSeq atomic.Int64
 
 	// endBitsValue 最后预留位bit值
 	endBitsValue int64
@@ -102,7 +105,7 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 	}
 	logLevel = log.GetLogLevel()
 
-	w, err := activateWorker(ctx, conf)
+	w, activateStart, err := activateWorker(ctx, conf)
 	if w == nil {
 		if err != nil {
 			return err
@@ -110,22 +113,44 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 		log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
 		return consts.ErrMsgWorkersNotAvailable
 	}
+
+	skipHB := false
+	if s, ok := ctx.Value(consts.ProjectName).(string); ok && s == consts.SkipHeartbeat {
+		skipHB = true
+	}
+	var leaseDeadline time.Time
+	if !skipHB {
+		if activateStart.IsZero() {
+			activateStart = time.Now()
+		}
+		leaseDeadline = activateStart.Add(workerLeaseDuration)
+		if time.Until(leaseDeadline) <= 0 {
+			log.Error(ctx, consts.ErrMsgWorkerLeaseLost.Error()+". activate worker exceeded lease duration")
+			return consts.ErrMsgWorkerLeaseLost
+		}
+	}
+
+	// 先停止旧心跳与在途发号，排空锁后再切换全局配置参数，消除重复 Init 数据竞争
 	stopBackgroundTasks()
+	workerLeaseValid.Store(false)
+	setLeaseDeadline(0)
+	drainIdGenerators()
+
 	currentWorker.Store(w)
 	workerCode = w.Code
 
 	initParams(ctx, conf)
 	currentTimeSeq(ctx)
 
-	workerLeaseValid.Store(true)
-
-	if s, ok := ctx.Value(consts.ProjectName).(string); ok && s == consts.SkipHeartbeat {
+	if skipHB {
 		// 支持单元测试，跳过启动心跳线程
 		setLeaseDeadline(0)
+		workerLeaseValid.Store(true)
 		return nil
 	}
 
-	setLeaseDeadline(workerLeaseDuration)
+	setLeaseDeadlineAt(leaseDeadline)
+	workerLeaseValid.Store(true)
 	// 脱离调用方启动 ctx 的超时/取消，保留上下文值用于日志追踪；后台协程生命周期由 Close / 重复 Init 管理
 	hbCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	doneCh := make(chan struct{})
@@ -141,9 +166,12 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 	return nil
 }
 
-// StopHeartbeat 停止并等待当前后台心跳协程退出（不主动释放 DB 槽位），用于重复初始化切换连接池前消除竞态
+// StopHeartbeat 停止并等待当前后台心跳协程退出、置旧租约失效并排空在途发号（不主动释放 DB 槽位），用于重复初始化切换连接池前消除竞态
 func StopHeartbeat() {
+	workerLeaseValid.Store(false)
+	setLeaseDeadline(0)
 	stopBackgroundTasks()
+	drainIdGenerators()
 }
 
 func stopBackgroundTasks() {
@@ -162,7 +190,18 @@ func stopBackgroundTasks() {
 	}
 }
 
-// Close 优雅关闭 worker：立即停止发号与后台心跳，等待在途心跳和发号排空；在毫秒/秒粒度下跨过当前时间片后主动释放 DB 槽位
+func drainIdGenerators() {
+	newIdLock.Lock()
+	newIdLock.Unlock()
+	codeStates.Range(func(_, v any) bool {
+		st := v.(*codeState)
+		st.mu.Lock()
+		st.mu.Unlock()
+		return true
+	})
+}
+
+// Close 优雅关闭 worker：立即停止发号与后台心跳，等待在途心跳和发号排空；在毫秒/秒粒度且未发生时钟回拨时跨过最大已发号时间片后主动释放 DB 槽位
 func Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -177,17 +216,14 @@ func Close(ctx context.Context) error {
 	}
 
 	// 排空已进入临界区的 NewId 与 NewIdByCode 调用
-	newIdLock.Lock()
-	newIdLock.Unlock()
-	codeStates.Range(func(_, v any) bool {
-		st := v.(*codeState)
-		st.mu.Lock()
-		st.mu.Unlock()
-		return true
-	})
+	drainIdGenerators()
 
-	// 仅在毫秒/秒粒度下跨过当前时间片后主动释放槽位；粗粒度由自然窗口保障唯一性
+	// 仅在毫秒/秒粒度下跨过历史最大已发号时间片后主动释放槽位；若发生过时钟回拨或为粗粒度则交由 120s 自然窗口保障唯一性
 	if timeUnit == consts.TimeUnitMillisecond || timeUnit == consts.TimeUnitSecond {
+		if timeBackFlipped.Load() {
+			log.Warn(ctx, "skip active ReleaseWorker because clock backwards occurred during this lease; rely on natural lease expiry")
+			return nil
+		}
 		if err := waitNextTimeSliceForRelease(ctx); err != nil {
 			return err
 		}
@@ -199,7 +235,10 @@ func Close(ctx context.Context) error {
 }
 
 func waitNextTimeSliceForRelease(ctx context.Context) error {
-	closeSeq := currentTimeSeq(ctx)
+	targetSeq := currentTimeSeq(ctx)
+	if maxIssued := maxIssuedTimeSeq.Load(); maxIssued > targetSeq {
+		targetSeq = maxIssued
+	}
 	sleepInterval := time.Millisecond
 	if timeUnit == consts.TimeUnitSecond {
 		sleepInterval = 10 * time.Millisecond
@@ -212,7 +251,7 @@ func waitNextTimeSliceForRelease(ctx context.Context) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if currentTimeSeq(ctx) > closeSeq {
+		if currentTimeSeq(ctx) > targetSeq {
 			return nil
 		}
 		timer.Reset(sleepInterval)
@@ -232,7 +271,10 @@ func setLeaseDeadline(d time.Duration) {
 		workerLeaseDeadline.Store(nil)
 		return
 	}
-	deadline := time.Now().Add(d)
+	setLeaseDeadlineAt(time.Now().Add(d))
+}
+
+func setLeaseDeadlineAt(deadline time.Time) {
 	workerLeaseDeadline.Store(&deadline)
 }
 
@@ -287,8 +329,11 @@ func initParams(ctx context.Context, conf config.RainDropConfig) {
 	}
 	timeUnit = conf.TimeUnit
 
-	timeBackInitValue = int64(conf.TimeBackBitValue)
-	timeBackBitValue.Store(timeBackInitValue)
+	initBackVal := int64(conf.TimeBackBitValue)
+	timeBackInitValue.Store(initBackVal)
+	timeBackBitValue.Store(initBackVal)
+	timeBackFlipped.Store(false)
+	maxIssuedTimeSeq.Store(0)
 	newIdLastTimeSeq.Store(0)
 	newIdSeq.Store(0)
 	codeStates.Clear()
@@ -325,27 +370,38 @@ func calcHeartbeatMaxTime(now time.Time, unit consts.TimeUnit) time.Time {
 	return heartbeatMaxTime
 }
 
-func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code string) (*model.RaindropWorker, error) {
+// gracefulReleaseMinGap 判定优雅释放记录（ReleaseWorker 写入 heartbeat_time = NOW() - 60s, update_time = NOW()）的最小差值
+const gracefulReleaseMinGap = time.Duration(consts.DatabaseTimeInterval*2-5) * time.Second
+
+func isGracefullyReleasedWorker(w *model.RaindropWorker) bool {
+	if w == nil || w.HeartbeatTime.IsZero() || w.UpdateTime.IsZero() {
+		return false
+	}
+	return w.UpdateTime.Sub(w.HeartbeatTime) >= gracefulReleaseMinGap
+}
+
+func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code string) (*model.RaindropWorker, time.Time, error) {
 	dbNow, err := db.Db.GetNowTime(ctx)
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	heartbeatMaxTime := calcHeartbeatMaxTime(dbNow, conf.TimeUnit)
 
 	if conf.PriorityEqualCodeWorkId && (conf.TimeUnit == consts.TimeUnitMillisecond || conf.TimeUnit == consts.TimeUnitSecond) {
 		w, e := db.Db.GetBeforeWorker(ctx, code)
 		if e != nil {
-			return nil, e
+			return nil, time.Time{}, e
 		}
 		if w != nil && w.Id >= conf.ServiceMinWorkId && w.Id <= conf.ServiceMaxWorkId {
-			if w.HeartbeatTime.Before(heartbeatMaxTime) {
+			if w.HeartbeatTime.Before(heartbeatMaxTime) || isGracefullyReleasedWorker(w) {
+				reqStart := time.Now()
 				w, e = db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
 				if e != nil {
-					return nil, e
+					return nil, time.Time{}, e
 				}
 				if w != nil {
-					return w, nil
+					return w, reqStart, nil
 				}
 			} else {
 				log.Warn(ctx, fmt.Sprintf("before worker %d for code %s is still within active lease window (heartbeat_time=%s), fallback to free workers",
@@ -357,33 +413,34 @@ func activateWorkerOnce(ctx context.Context, conf config.RainDropConfig, code st
 	workers, err := db.Db.QueryFreeWorkers(ctx, heartbeatMaxTime)
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	if len(workers) <= 0 {
-		return nil, consts.ErrMsgWorkersNotAvailable
+		return nil, time.Time{}, consts.ErrMsgWorkersNotAvailable
 	}
 
 	for _, w := range workers {
 		if w.Id < conf.ServiceMinWorkId || w.Id > conf.ServiceMaxWorkId {
 			continue
 		}
+		reqStart := time.Now()
 		w2, e := db.Db.ActivateWorker(ctx, w.Id, code, int(conf.TimeUnit), w.Version)
 		if e != nil {
-			return nil, e
+			return nil, time.Time{}, e
 		}
 		if w2 != nil {
-			return w2, nil
+			return w2, reqStart, nil
 		}
 	}
-	return nil, consts.ErrMsgWorkersNotAvailable
+	return nil, time.Time{}, consts.ErrMsgWorkersNotAvailable
 }
 
 // activateWorker 激活worker（当配置了 WorkerActivateTimeout 或 ctx 带 deadline 时，无空闲槽位按周期重试等待）
-func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.RaindropWorker, error) {
+func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.RaindropWorker, time.Time, error) {
 	ip, err := utils.GetLocalIP()
 	if err != nil {
 		log.Error(ctx, "get local ip fail: "+err.Error(), err)
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	code := ip + "#" + strconv.Itoa(conf.ServicePort) + "#" + strconv.Itoa(int(conf.TimeUnit)) + "#" + utils.GetFirstMacAddr()
 
@@ -404,16 +461,20 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 	}
 
 	for {
-		w, err := activateWorkerOnce(waitCtx, conf, code)
+		w, reqStart, err := activateWorkerOnce(waitCtx, conf, code)
 		if w != nil {
-			return w, err
+			return w, reqStart, err
+		}
+		if waitCtx.Err() != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
+			return nil, time.Time{}, consts.ErrMsgWorkersNotAvailable
 		}
 		if !errors.Is(err, consts.ErrMsgWorkersNotAvailable) {
-			return nil, err
+			return nil, time.Time{}, err
 		}
 		if !shouldRetry {
 			log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
-			return nil, consts.ErrMsgWorkersNotAvailable
+			return nil, time.Time{}, consts.ErrMsgWorkersNotAvailable
 		}
 
 		log.Warn(ctx, fmt.Sprintf("no available worker for code %s, retrying in %s", code, retryInterval))
@@ -422,10 +483,10 @@ func activateWorker(ctx context.Context, conf config.RainDropConfig) (*model.Rai
 		case <-waitCtx.Done():
 			timer.Stop()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, time.Time{}, ctx.Err()
 			}
 			log.Error(ctx, consts.ErrMsgWorkersNotAvailable.Error())
-			return nil, consts.ErrMsgWorkersNotAvailable
+			return nil, time.Time{}, consts.ErrMsgWorkersNotAvailable
 		case <-timer.C:
 		}
 	}
@@ -519,10 +580,12 @@ func NewId(ctx context.Context) (int64, error) {
 		// timeBackValue 取反，避免重复
 		timeBackValue = timeBackValue ^ 1
 		timeBackBitValue.Store(timeBackValue)
+		timeBackFlipped.Store(true)
 	}
 	if lastTimeSeq != timestamp {
 		newIdLastTimeSeq.Store(timestamp)
 	}
+	recordMaxIssuedTimeSeq(timestamp)
 
 	return (delta << timeStampShift) |
 		(workerId << workerIdShift) |
@@ -532,6 +595,9 @@ func NewId(ctx context.Context) (int64, error) {
 }
 
 func NewIdByCode(ctx context.Context, code string) (int64, error) {
+	if err := checkWorkerLease(); err != nil {
+		return 0, err
+	}
 	st := getCodeState(code)
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -580,10 +646,12 @@ func NewIdByCode(ctx context.Context, code string) (int64, error) {
 		// timeBackValue 取反，避免重复
 		timeBackValue = timeBackValue ^ 1
 		st.timeBackValue = timeBackValue
+		timeBackFlipped.Store(true)
 	}
 	if lastTimeSeq != timestamp {
 		st.lastTimeSeq = timestamp
 	}
+	recordMaxIssuedTimeSeq(timestamp)
 
 	return (delta << timeStampShift) |
 		(workerId << workerIdShift) |
@@ -592,12 +660,24 @@ func NewIdByCode(ctx context.Context, code string) (int64, error) {
 		endBitsValue, nil
 }
 
+func recordMaxIssuedTimeSeq(ts int64) {
+	for {
+		cur := maxIssuedTimeSeq.Load()
+		if ts <= cur {
+			return
+		}
+		if maxIssuedTimeSeq.CompareAndSwap(cur, ts) {
+			return
+		}
+	}
+}
+
 func getCodeState(code string) *codeState {
 	if v, ok := codeStates.Load(code); ok {
 		return v.(*codeState)
 	}
 	st := &codeState{
-		timeBackValue: timeBackInitValue,
+		timeBackValue: timeBackInitValue.Load(),
 	}
 	actual, _ := codeStates.LoadOrStore(code, st)
 	return actual.(*codeState)

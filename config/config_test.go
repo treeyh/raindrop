@@ -339,7 +339,7 @@ func TestCheckConfigWorkerActivateRetryFields(t *testing.T) {
 func TestCheckConfigTableNameValidation(t *testing.T) {
 	ctx := context.Background()
 
-	validNames := []string{"", "soc_raindrop_worker", "_custom_tbl_1", "WorkerTable99"}
+	validNames := []string{"", "soc_raindrop_worker", "_custom_tbl_1", "WorkerTable99", strings.Repeat("a", 51)}
 	for _, name := range validNames {
 		conf := baseValidConfig()
 		conf.DbConfig.TableName = name
@@ -355,6 +355,7 @@ func TestCheckConfigTableNameValidation(t *testing.T) {
 		"t; DROP TABLE users;--",
 		"tbl`inject",
 		`tbl"inject`,
+		strings.Repeat("a", 52),
 		strings.Repeat("a", 65),
 	}
 	for _, name := range invalidNames {

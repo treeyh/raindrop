@@ -410,11 +410,13 @@ func TestMySqlReleaseWorkerAndDbClose(t *testing.T) {
 		t.Fatalf("ReleaseWorker(nil) should return nil, got %v", err)
 	}
 
-	// 正常释放：校验带乐观锁 version 且重置 heartbeat_time
+	// 正常释放：校验带乐观锁 version 且使用安全冷却时间（不写死 2023-01-01 避免异机插队）
 	if err := m.ReleaseWorker(ctx, &model.RaindropWorker{Id: 3, Version: 9}); err != nil {
 		t.Fatalf("ReleaseWorker failed: %v", err)
 	}
-	if !strings.Contains(lastSQL, "'2023-01-01 00:00:00'") || !strings.Contains(lastSQL, "`version` = ?") {
+	if !strings.Contains(lastSQL, "DATE_SUB(NOW(), INTERVAL 60 SECOND)") ||
+		!strings.Contains(lastSQL, "`update_time` = NOW()") ||
+		!strings.Contains(lastSQL, "`version` = ?") {
 		t.Fatalf("unexpected MySQL release SQL: %s", lastSQL)
 	}
 
@@ -651,6 +653,16 @@ func TestMySqlUsesDbNowAndDelFlagAndRowsErrAndPoolBinding(t *testing.T) {
 
 	if _, err := m.QueryFreeWorkers(ctx, time.Now()); !errors.Is(err, rowsIterErr) {
 		t.Fatalf("MySQL QueryFreeWorkers must return rows.Err(), got: %v", err)
+	}
+
+	// 验证 InitMySqlDb 使用 PingContext(ctx) 尊重已取消的上下文
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := InitMySqlDb(canceledCtx, config.RainDropDbConfig{
+		DbType: "raindrop_fake_mysql",
+		DbUrl:  "dsn",
+	}, silent); !errors.Is(err, context.Canceled) {
+		t.Fatalf("InitMySqlDb must honor canceled ctx via PingContext, got: %v", err)
 	}
 }
 
