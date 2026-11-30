@@ -3,12 +3,27 @@ package config
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/logger"
 )
+
+// 表名上限 51 字符，确保 PostgreSQL 自动创建的 idx_<tableName>_hb_time 索引名不超过 63 字节 NAMEDATALEN 上限
+var validTableNamePattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,50}$`)
+
+// ValidateTableName 校验自定义表名是否为合法 SQL 标识符（空值表示使用默认表名）
+func ValidateTableName(tableName string) error {
+	if tableName == "" {
+		return nil
+	}
+	if !validTableNamePattern.MatchString(tableName) {
+		return errors.New("invalid TableName: must match ^[a-zA-Z_][a-zA-Z0-9_]{0,50}$")
+	}
+	return nil
+}
 
 type RainDropDbConfig struct {
 	// DbType 数据库类型，mysql、postgresql
@@ -130,21 +145,46 @@ type RainDropConfig struct {
 	EndBitsLength int `json:"endBitsLength"`
 
 	// EndBitsValue 可选预留位的值，默认： `0`
-	EndBitsValue int `json:"endBitValue"`
+	EndBitsValue int `json:"endBitsValue"`
+
+	// WorkerActivateTimeout 启动获取空闲 worker 时的最大等待重试时长；<= 0 表示不额外配置超时（若 ctx 带 deadline 则按 ctx 截止时间重试）
+	WorkerActivateTimeout time.Duration `json:"workerActivateTimeout"`
+
+	// WorkerActivateRetryInterval 启动无空闲 worker 时的重试轮询间隔，默认 2 秒
+	WorkerActivateRetryInterval time.Duration `json:"workerActivateRetryInterval"`
 }
 
 func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
-	idMode := strings.ToLower(conf.IdMode)
-	if idMode != consts.IdModeSnowflake && idMode != consts.IdModeNumberSection {
-		conf.IdMode = consts.IdModeSnowflake
+	idMode := strings.ToLower(strings.TrimSpace(conf.IdMode))
+	if idMode == "" {
+		idMode = consts.IdModeSnowflake
 	}
+	if idMode != consts.IdModeSnowflake {
+		return errors.New("unsupported IdMode: " + conf.IdMode + " (only snowflake is currently supported)")
+	}
+	conf.IdMode = idMode
 
-	if conf.DbConfig.DbType == "" {
-		conf.DbConfig.DbType = consts.DbTypeMySql
+	dbType := strings.ToLower(strings.TrimSpace(conf.DbConfig.DbType))
+	if dbType == "" {
+		dbType = consts.DbTypeMySql
+	}
+	if dbType != consts.DbTypeMySql && dbType != consts.DbTypePostgreSQL {
+		return errors.New("unsupported DbType: " + conf.DbConfig.DbType)
+	}
+	conf.DbConfig.DbType = dbType
+
+	if err := ValidateTableName(conf.DbConfig.TableName); err != nil {
+		return err
 	}
 
 	if conf.ServicePort < 0 || conf.ServicePort > 65535 {
 		return errors.New("ServicePort range between 0 and 65535")
+	}
+	if conf.WorkerActivateTimeout < 0 {
+		return errors.New("WorkerActivateTimeout must not be negative")
+	}
+	if conf.WorkerActivateRetryInterval < 0 {
+		return errors.New("WorkerActivateRetryInterval must not be negative")
 	}
 
 	err := checkTimeUnitConfig(ctx, conf)
@@ -157,8 +197,20 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 		return err
 	}
 
-	if time.Now().Unix() < conf.StartTimeStamp.Unix() {
+	if conf.StartTimeStamp.IsZero() {
 		return consts.ErrMsgStartTimeStampError
+	}
+
+	now := time.Now()
+	if now.Before(conf.StartTimeStamp) {
+		return consts.ErrMsgStartTimeStampError
+	}
+
+	nowSeq := conf.TimeUnit.FromUnixMilli(now.UnixMilli())
+	startSeq := conf.TimeUnit.FromUnixMilli(conf.StartTimeStamp.UnixMilli())
+	maxTimeStamp := (int64(1) << conf.TimeStampLength) - 1
+	if delta := nowSeq - startSeq; delta < 0 || delta > maxTimeStamp {
+		return consts.ErrMsgTimeStampOutOfRangeError
 	}
 
 	if conf.TimeBackBitValue != 0 && conf.TimeBackBitValue != 1 {
@@ -169,7 +221,7 @@ func CheckConfig(ctx context.Context, conf *RainDropConfig) error {
 		return errors.New("EndBitsLength needs to be between 0 and 5")
 	} else if conf.EndBitsLength > 0 {
 		maxEndBitsValue := (1 << conf.EndBitsLength) - 1
-		if conf.EndBitsValue > maxEndBitsValue || conf.EndBitsLength < 0 {
+		if conf.EndBitsValue < 0 || conf.EndBitsValue > maxEndBitsValue {
 			return errors.New("EndBitsValue The value range is not in the EndBitsLength range")
 		}
 	} else {
@@ -206,6 +258,8 @@ func checkTimeUnitConfig(ctx context.Context, conf *RainDropConfig) error {
 		if conf.TimeStampLength < 15 || conf.TimeStampLength > 40 {
 			return errors.New("When TimeUnit is day, TimeLength must be between 15 and 40")
 		}
+	default:
+		return errors.New("TimeUnit must be between 1 and 5")
 	}
 	return nil
 }

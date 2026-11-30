@@ -2,7 +2,10 @@ package raindrop
 
 import (
 	"context"
+	"errors"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/treeyh/raindrop/config"
@@ -15,19 +18,27 @@ import (
 
 var (
 	log logger.ILogger
+
+	dsnPasswordPattern     = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
+	libpqPasswordPattern   = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
+	urlSchemePrefixPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
+	libpqKeyPrefixPattern  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
+	urlQueryKeyPattern     = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)
 )
 
 // Init 初始化
 func Init(ctx context.Context, conf config.RainDropConfig) {
 
-	initLogger(ctx, conf)
-	log.Info(ctx, "raindrop init. config: "+utils.ToJsonIgnoreError(conf))
+	initLogger(ctx, &conf)
+	log.Info(ctx, "raindrop init. config: "+utils.ToJsonIgnoreError(sanitizeConfigForLog(conf)))
 
 	err := config.CheckConfig(ctx, &conf)
 	if err != nil {
 		log.Fatal(ctx, "config check fail: "+err.Error(), err)
 	}
 	log.Debug(ctx, "check config over.")
+	// 重复 Init 切换连接池前先停止已有后台心跳协程，避免旧心跳与 initDb 并发读写全局 DB 连接池
+	worker.StopHeartbeat()
 	err = initDb(ctx, conf)
 	if err != nil {
 		log.Fatal(ctx, "init db fail: "+err.Error(), err)
@@ -62,31 +73,101 @@ func NewIdContextByCode(ctx context.Context, code string) (int64, error) {
 	return worker.NewIdByCode(ctx, code)
 }
 
+// Close 优雅关闭雨滴发号器：停止发号与心跳、主动释放 worker 槽位并关闭数据库连接池
+func Close(ctx context.Context) error {
+	workerErr := worker.Close(ctx)
+	dbErr := db.Close()
+	if workerErr != nil {
+		return workerErr
+	}
+	return dbErr
+}
+
 // initLogger 初始化日志
-func initLogger(ctx context.Context, conf config.RainDropConfig) {
+func initLogger(ctx context.Context, conf *config.RainDropConfig) {
 	if conf.Logger != nil {
 		log = conf.Logger
 	} else {
 		log = logger.New(&logger.DefaultWriter{}, logger.Info, true)
+		conf.Logger = log
 	}
+}
+
+func sanitizeConfigForLog(conf config.RainDropConfig) config.RainDropConfig {
+	conf.DbConfig.DbUrl = maskDbUrl(conf.DbConfig.DbUrl)
+	conf.Logger = nil
+	return conf
+}
+
+func maskDbUrl(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	prefix := ""
+	rest := s
+	if loc := urlSchemePrefixPattern.FindStringIndex(s); loc != nil {
+		prefix = s[:loc[1]]
+		rest = s[loc[1]:]
+	} else if libpqKeyPrefixPattern.MatchString(s) {
+		// PostgreSQL libpq key=value 格式：未加引号的值仅按空白截断，不被 '&' 分隔，且支持反斜杠转义空格
+		return libpqPasswordPattern.ReplaceAllString(s, "${1}******")
+	}
+
+	authority := rest
+	if lastQ := strings.LastIndex(rest, "?"); lastQ >= 0 {
+		beforeQ := rest[:lastQ]
+		afterQ := rest[lastQ+1:]
+		if isUrlQueryBoundary(beforeQ, afterQ) {
+			authority = beforeQ
+		}
+	}
+	if atIdx := strings.LastIndex(authority, "@"); atIdx >= 0 {
+		userInfo := rest[:atIdx]
+		if colonIdx := strings.Index(userInfo, ":"); colonIdx >= 0 {
+			rest = userInfo[:colonIdx+1] + "******" + rest[atIdx:]
+		}
+	}
+	return dsnPasswordPattern.ReplaceAllString(prefix+rest, "${1}******")
+}
+
+func isUrlQueryBoundary(beforeQ, afterQ string) bool {
+	if !strings.Contains(beforeQ, "@") && !strings.Contains(beforeQ, "/") {
+		return false
+	}
+	if afterQ == "" {
+		return true
+	}
+	if !urlQueryKeyPattern.MatchString(afterQ) {
+		return false
+	}
+	// 若任意 '&' 分段内出现 "@.../"（如无 query 的密码含 "?k=v&m=n@host/db" 或 "@/db"），说明 '?' 位于密码内部而非 query 边界
+	for _, param := range strings.Split(afterQ, "&") {
+		if atIdx := strings.Index(param, "@"); atIdx >= 0 && strings.Contains(param[atIdx+1:], "/") {
+			return false
+		}
+	}
+	return true
 }
 
 // initDb 初始化数据库
 func initDb(ctx context.Context, conf config.RainDropConfig) error {
 	var err error
-	if consts.DbTypeMySql == conf.DbConfig.DbType {
+	dbType := strings.ToLower(strings.TrimSpace(conf.DbConfig.DbType))
+	if consts.DbTypeMySql == dbType {
 		err = db.InitMySqlDb(ctx, conf.DbConfig, log)
-	} else if consts.DbTypePostgreSQL == conf.DbConfig.DbType {
+	} else if consts.DbTypePostgreSQL == dbType {
 		err = db.InitPostgreSqlDb(ctx, conf.DbConfig, log)
 	} else {
-		err = db.InitPostgreSqlDb(ctx, conf.DbConfig, log)
+		err = errors.New("unsupported DbType: " + conf.DbConfig.DbType)
 	}
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
 	log.Debug(ctx, "raindrop database initialization completed.")
-	return err
+	return nil
 }
 
 // initRaindrop 初始化雨滴
@@ -99,6 +180,9 @@ func initRaindrop(ctx context.Context, conf config.RainDropConfig) error {
 	if err != nil {
 		log.Error(ctx, err.Error(), err)
 		return err
+	}
+	if conf.Logger == nil {
+		conf.Logger = log
 	}
 	err = worker.Init(ctx, conf)
 	if err != nil {
@@ -118,7 +202,7 @@ func checkDbTimeInterval(ctx context.Context) error {
 		return err
 	}
 
-	if now.Unix() > (dbNow.Unix()+consts.DatabaseTimeInterval) || now.Unix() < (dbNow.Unix()-consts.DatabaseTimeInterval) {
+	if now.Sub(dbNow).Abs() > time.Duration(consts.DatabaseTimeInterval)*time.Second {
 		log.Error(ctx, consts.ErrMsgDatabaseServerTimeInterval.Error()+". system now time:"+now.String()+"; system now unix: "+strconv.FormatInt(now.Unix(), 10)+" ; db now time:"+dbNow.String()+"; db now unix: "+strconv.FormatInt(dbNow.Unix(), 10))
 		panic(consts.ErrMsgDatabaseServerTimeInterval.Error())
 		// return consts.ErrMsgDatabaseServerTimeInterval

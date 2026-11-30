@@ -32,4 +32,10 @@ var (
 
 	// ErrMsgGetCodeLockFail 获取编号锁失败
 	ErrMsgGetCodeLockFail = errors.New("Failed to get code lock")
+
+	// ErrMsgWorkerLeaseLost worker心跳租约已失效或被其他节点抢占
+	ErrMsgWorkerLeaseLost = errors.New("Worker lease lost")
+
+	// ErrMsgTimeStampOutOfRangeError 时间戳超出配置位宽或早于起始时间
+	ErrMsgTimeStampOutOfRangeError = errors.New("Timestamp is out of configured range")
 )

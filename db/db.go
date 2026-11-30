@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -14,10 +16,14 @@ import (
 	"github.com/treeyh/raindrop/model"
 )
 
+const defaultTableName = "soc_raindrop_worker"
+
 var (
 	Db IDb
 
 	// Db  *MySqlDb
+
+	dbPoolMu sync.Mutex
 
 	_mysqlDb *sql.DB
 
@@ -25,7 +31,7 @@ var (
 
 	log logger.ILogger
 
-	tableName = "soc_raindrop_worker"
+	tableName = defaultTableName
 )
 
 type IDb interface {
@@ -53,36 +59,57 @@ type IDb interface {
 	// HeartbeatWorker 心跳
 	HeartbeatWorker(ctx context.Context, worker *model.RaindropWorker) (*model.RaindropWorker, error)
 
+	// ReleaseWorker 优雅释放worker槽位
+	ReleaseWorker(ctx context.Context, worker *model.RaindropWorker) error
+
 	// GetWorkerById 根据id获取worker
 	GetWorkerById(ctx context.Context, id int64) (*model.RaindropWorker, error)
+}
+
+func resolveTableName(name string) (string, error) {
+	if err := config.ValidateTableName(name); err != nil {
+		return "", err
+	}
+	if name == "" {
+		return defaultTableName, nil
+	}
+	return name, nil
 }
 
 // InitMySqlDb 初始化MySql
 func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
 	log = l
 
-	if dbConfig.TableName != "" {
-		tableName = dbConfig.TableName
+	targetTable, err := resolveTableName(dbConfig.TableName)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
-	var err error
-	_mysqlDb, err = sql.Open(dbConfig.DbType, dbConfig.DbUrl)
+	newDb, err := sql.Open(dbConfig.DbType, dbConfig.DbUrl)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	_mysqlDb.SetMaxOpenConns(consts.DbMaxOpenConns)
-	_mysqlDb.SetMaxIdleConns(consts.DbMaxIdleConns)
+	newDb.SetMaxOpenConns(consts.DbMaxOpenConns)
+	newDb.SetMaxIdleConns(consts.DbMaxIdleConns)
 
-	err = _mysqlDb.Ping()
-	if err != nil {
+	if err = newDb.PingContext(ctx); err != nil {
+		_ = newDb.Close()
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	Db = &MySqlDb{}
-	Db.InitSql(tableName)
+	newImpl := &MySqlDb{db: newDb}
+	newImpl.InitSql(targetTable)
+
+	dbPoolMu.Lock()
+	_ = closePoolsLocked()
+	_mysqlDb = newDb
+	tableName = targetTable
+	Db = newImpl
+	dbPoolMu.Unlock()
 	return nil
 }
 
@@ -90,40 +117,79 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
 	log = l
 
-	if dbConfig.TableName != "" {
-		tableName = dbConfig.TableName
+	targetTable, err := resolveTableName(dbConfig.TableName)
+	if err != nil {
+		log.Error(ctx, err.Error(), err)
+		return err
 	}
 
-	var err error
-	dbUrl := "postgres://" + strings.TrimSpace(dbConfig.DbUrl)
-	_pgDbPool, err = pgxpool.New(ctx, dbUrl)
+	dbUrl := normalizePostgresURL(dbConfig.DbUrl)
+	newPool, err := pgxpool.New(ctx, dbUrl)
 	if err != nil {
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	err = _pgDbPool.Ping(ctx)
-	if err != nil {
+	if err = newPool.Ping(ctx); err != nil {
+		newPool.Close()
 		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
-	Db = &PostgreSqlDb{}
-	Db.InitSql(tableName)
+	newImpl := &PostgreSqlDb{conn: newPool}
+	newImpl.InitSql(targetTable)
+
+	dbPoolMu.Lock()
+	_ = closePoolsLocked()
+	_pgDbPool = newPool
+	tableName = targetTable
+	Db = newImpl
+	dbPoolMu.Unlock()
 	return nil
 }
 
+var libpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
+
+func normalizePostgresURL(raw string) string {
+	dbUrl := strings.TrimSpace(raw)
+	if dbUrl == "" {
+		return ""
+	}
+	lower := strings.ToLower(dbUrl)
+	// pgx/v5 对 scheme 大小写敏感，必须归一化为小写 postgres:// 或 postgresql://
+	if strings.HasPrefix(lower, "postgres://") {
+		return "postgres://" + dbUrl[len("postgres://"):]
+	}
+	if strings.HasPrefix(lower, "postgresql://") {
+		return "postgresql://" + dbUrl[len("postgresql://"):]
+	}
+	// libpq key=value 格式（以合法参数名=开头，兼容等号前空白及密码含 @）原样透传；其余兼容无 scheme 前缀的历史写法
+	if libpqKeyPrefixPattern.MatchString(dbUrl) {
+		return dbUrl
+	}
+	return "postgres://" + dbUrl
+}
+
 func InitTableWorkers(ctx context.Context, beginId int64, endId int64) error {
-	exist, err := Db.ExistTable(ctx)
-	if err != nil {
-		return err
+	return Db.InitTableWorkers(ctx, beginId, endId)
+}
+
+// Close 关闭数据库连接池（幂等、并发安全）
+func Close() error {
+	dbPoolMu.Lock()
+	defer dbPoolMu.Unlock()
+	return closePoolsLocked()
+}
+
+func closePoolsLocked() error {
+	var err error
+	if _mysqlDb != nil {
+		err = _mysqlDb.Close()
+		_mysqlDb = nil
 	}
-	if exist {
-		return nil
-	}
-	err = Db.InitTableWorkers(ctx, beginId, endId)
-	if err != nil {
-		return err
+	if _pgDbPool != nil {
+		_pgDbPool.Close()
+		_pgDbPool = nil
 	}
 	return err
 }

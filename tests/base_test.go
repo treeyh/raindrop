@@ -3,11 +3,15 @@ package tests
 import (
 	"context"
 	"database/sql"
+	"errors"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/treeyh/raindrop/config"
 	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/logger"
+	"os"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -33,10 +37,13 @@ func init() {
 	ctx := getTestContext()
 
 	dbConfig := getTestConfig()
-	if consts.DbTypeMySql == dbConfig.DbType {
-		initTestMySqlDb(ctx)
+	if strings.TrimSpace(dbConfig.DbUrl) == "" {
+		return
+	}
+	if consts.DbTypeMySql == strings.ToLower(dbConfig.DbType) {
+		_ = initTestMySqlDb(ctx)
 	} else {
-		initTestPostgreSqlDb(ctx)
+		_ = initTestPostgreSqlDb(ctx)
 	}
 }
 
@@ -50,20 +57,23 @@ func getTestContext() context.Context {
 	return ctx
 }
 
-func getTestConfig() config.RainDropDbConfig {
-
-	return config.RainDropDbConfig{
-		DbType:    consts.DbTypePostgreSQL,
-		DbUrl:     "proot:4pVmsxTuB_5ZlnSX@127.0.0.1:5432/soc_expense_tracker_utest_db",
-		TableName: tableName,
+func getTestTableName() string {
+	if tbl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_TABLE_NAME")); tbl != "" {
+		return tbl
 	}
+	return tableName
+}
 
-	//return config.RainDropDbConfig{
-	//	DbType: "mysql",
-	//	//DbUrl:     "root:mysqlpw@(172.25.100.40:3306)/test?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai",
-	//	TableName: tableName,
-	//	DbUrl:     "dev_account:9CrgLlsDN9QlitQFRNW9@(rm-uf6cl3tt9t814wv84.mysql.rds.aliyuncs.com)/test?charset=utf8mb4&parseTime=True&loc=Asia%2FShanghai",
-	//}
+func getTestConfig() config.RainDropDbConfig {
+	dbType := strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_TYPE"))
+	if dbType == "" {
+		dbType = consts.DbTypePostgreSQL
+	}
+	return config.RainDropDbConfig{
+		DbType:    dbType,
+		DbUrl:     strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_URL")),
+		TableName: getTestTableName(),
+	}
 }
 
 func getTestStdoutLogger() logger.ILogger {
@@ -166,16 +176,28 @@ func initTestMySqlDb(ctx context.Context) error {
 
 	err = _mysqlDbConn.Ping()
 	if err != nil {
+		_ = _mysqlDbConn.Close()
+		_mysqlDbConn = nil
 		return err
 	}
 	return nil
 }
 
+var testLibpqKeyPrefixPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
+
 // initTestPostgreSqlDb 初始化PostgreSql
 func initTestPostgreSqlDb(ctx context.Context) error {
 	dbConfig := getTestConfig()
 	var err error
-	dbUrl := dbConfig.DbUrl
+	dbUrl := strings.TrimSpace(dbConfig.DbUrl)
+	lower := strings.ToLower(dbUrl)
+	if strings.HasPrefix(lower, "postgres://") {
+		dbUrl = "postgres://" + dbUrl[len("postgres://"):]
+	} else if strings.HasPrefix(lower, "postgresql://") {
+		dbUrl = "postgresql://" + dbUrl[len("postgresql://"):]
+	} else if dbUrl != "" && !testLibpqKeyPrefixPattern.MatchString(dbUrl) {
+		dbUrl = "postgres://" + dbUrl
+	}
 	_pgDbPool, err = pgxpool.New(ctx, dbUrl)
 	if err != nil {
 		return err
@@ -183,6 +205,8 @@ func initTestPostgreSqlDb(ctx context.Context) error {
 
 	err = _pgDbPool.Ping(ctx)
 	if err != nil {
+		_pgDbPool.Close()
+		_pgDbPool = nil
 		return err
 	}
 	return nil
@@ -190,22 +214,34 @@ func initTestPostgreSqlDb(ctx context.Context) error {
 
 // dropTestWorkerTable 删除表
 func dropTestWorkerTable(ctx context.Context, dbType string) error {
+	tbl := getTestTableName()
 
-	s := "DROP TABLE " + tableName + ";"
-
-	if dbType == consts.DbTypeMySql {
-		_, err := _mysqlDbConn.ExecContext(ctx, s)
-		return err
-	} else {
-		_, err := _pgDbPool.Exec(ctx, s)
+	if strings.ToLower(strings.TrimSpace(dbType)) == consts.DbTypeMySql {
+		if _mysqlDbConn == nil {
+			return errors.New("mysql test db not initialized (set RAINDROP_TEST_DB_URL)")
+		}
+		_, err := _mysqlDbConn.ExecContext(ctx, "DROP TABLE IF EXISTS `"+tbl+"`;")
 		return err
 	}
-
+	if _pgDbPool == nil {
+		return errors.New("postgresql test db not initialized (set RAINDROP_TEST_DB_URL)")
+	}
+	_, err := _pgDbPool.Exec(ctx, `DROP TABLE IF EXISTS "`+tbl+`";`)
+	return err
 }
 
 // updateWorker 更新 Worker
 func updateWorker(ctx context.Context, id int64, code string, timeUnit int, heartbeatTime time.Time) error {
-	s := "UPDATE " + tableName + " SET code = ?, time_unit = ?, heartbeat_time = ? WHERE id = ? "
-	_, err := _mysqlDbConn.ExecContext(ctx, s)
-	return err
+	tbl := getTestTableName()
+	if _mysqlDbConn != nil {
+		s := "UPDATE `" + tbl + "` SET `code` = ?, `time_unit` = ?, `heartbeat_time` = ? WHERE `id` = ? "
+		_, err := _mysqlDbConn.ExecContext(ctx, s, code, timeUnit, heartbeatTime, id)
+		return err
+	}
+	if _pgDbPool != nil {
+		s := `UPDATE "` + tbl + `" SET "code" = $1, "time_unit" = $2, "heartbeat_time" = $3 WHERE "id" = $4 `
+		_, err := _pgDbPool.Exec(ctx, s, code, timeUnit, heartbeatTime, id)
+		return err
+	}
+	return errors.New("test db not initialized (set RAINDROP_TEST_DB_URL)")
 }
