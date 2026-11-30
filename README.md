@@ -1,180 +1,453 @@
-# 1. 雨滴 ID 生成器【raindrop】设计方案
+# Raindrop（雨滴 ID 生成器）
 
-雨滴id生成器
+简体中文 | [English](./README_en.md)
 
-[![MIT license](https://img.shields.io/badge/license-MIT-brightgreen.svg)](https://opensource.org/licenses/MIT)
+[![MIT license](https://img.shields.io/badge/license-MIT-brightgreen.svg)](./LICENSE)
+[![Go Version](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go)](./go.mod)
 
-## 1.1. 目的
+**Raindrop（雨滴）** 是一个面向 Go 服务的轻量级、嵌入式分布式趋势递增 64 位唯一 ID 生成库。
 
-为了解决应用中需要生成不重复递增 ID 的场景。
+依托业务现有的关系型数据库（MySQL / PostgreSQL）自动分配与维护 `WorkerId`，无需引入 ZooKeeper、etcd 等额外协调中间件；发号过程完全在本地进程内存中完成，零 RPC 开销，天然适配 Docker 与 Kubernetes 容器动态扩缩容场景。
 
-常见的 id 生成策略有如下方案:
+---
 
-1. 使用数据库自有策略生成自增 ID；
-2. 使用 uuid 或 guid；
-3. 读取当前毫秒数；
-4. Redis 生成 ID；
-5. 基于号段生成 ID；
-6. Twitter 的 snowflake 算法；
+## 目录
 
-以上方案均有各自的优缺点。
+- [1. 背景与设计目标](#1-背景与设计目标)
+- [2. 核心特性](#2-核心特性)
+- [3. 运行前置条件](#3-运行前置条件)
+- [4. 类雪花模式位定义](#4-类雪花模式位定义)
+  - [4.1 位段详细说明](#41-位段详细说明)
+  - [4.2 各时间单位可用年限参考](#42-各时间单位可用年限参考)
+  - [4.3 兼容 JavaScript 最大安全整数建议](#43-兼容-javascript-最大安全整数建议)
+- [5. WorkerId 协调、心跳与优雅关闭机制](#5-workerid-协调心跳与优雅关闭机制)
+- [6. 配置项说明](#6-配置项说明)
+- [7. 接入集成指南](#7-接入集成指南)
+  - [7.1 安装](#71-安装)
+  - [7.2 快速开始（MySQL / PostgreSQL）](#72-快速开始mysql--postgresql)
+  - [7.3 按业务编号独立发号](#73-按业务编号独立发号)
+  - [7.4 自定义日志接入](#74-自定义日志接入)
+  - [7.5 数据库表初始化与手工建表](#75-数据库表初始化与手工建表)
+  - [7.6 公开 API 一览](#76-公开-api-一览)
+  - [7.7 常见错误说明](#77-常见错误说明)
+- [8. 生产运维与最佳实践](#8-生产运维与最佳实践)
+- [9. 运行测试](#9-运行测试)
+- [10. 开源协议](#10-开源协议)
 
-## 1.2. 方案概述
+---
 
-本项目计划支持两种 ID 生成方案，分别是类雪花算法和基于号段步长的 ID 生成策略。
+## 1. 背景与设计目标
 
-本方案选择使用数据库来作为 worker 分配和持久化工具。
+在分布式系统中，业务常需要生成全局唯一且趋势递增的数值 ID。常见方案包括：
 
-类雪花算法策略支持如下功能：
+1. 数据库自增 ID；
+2. UUID / GUID；
+3. 当前毫秒时间戳拼接随机数；
+4. Redis 自增发号；
+5. 基于数据库号段（Segment）发号；
+6. Twitter Snowflake（雪花）算法。
 
-- WorkerId 自动获取，支持 K8s、Docker 等容器环境。支持单节点和多节点的 ID 生成场景；
-- 可自定义时间戳，worker 等号段长度，能够通过该方式支持较小数字的 ID 生成，支持 JS Number 数值不够场景；
-- 支持时间回拨场景，本算法能够自动适应，但同一时间戳的回拨只能一次；
-- 能够以模块方式集成在项目内部，避免远程调用性能损耗；
-- 支持根据编号获取 ID，不同编号的 ID 序列互补影响；
-- 支持预留位，支持扩展场景，如：
-    - 调整各位长度时，确保 ID 生成不重复；
-    - 更换其他 ID 生成器时，确保生成的 ID 不重复；
-    - 可以支持不同数据中心的 ID 标识；
+上述方案各有取舍：数据库/Redis 强依赖中心节点或网络往返，UUID 无序不利于 B+Tree 索引，原生 Snowflake 需要人工或外部注册中心管理 `WorkerId` 且对时钟回拨与前端 JS 精度不够友好。
 
-本项目支持内置集成在服务内部，避免由于调用链路造成的性能损耗。也可以选择部署统一的 id 生成服务。
+**Raindrop** 计划支持**类雪花算法（`snowflake`）**与**号段模式（`numbersection`）**两种策略（**当前版本已完整实现 `snowflake` 模式**，`numbersection` 仍在规划中）。通过将发号器以 Go 库形式内嵌至业务进程（亦可在外层封装 HTTP/gRPC 作为独立发号服务），在保证低延迟与高吞吐的同时，解决容器化部署下的 `WorkerId` 自动管理与时钟容错问题。
 
-## 1.3. 依赖
+---
 
-- 时间同步: 应用服务器和数据库服务器需要开启时间同步，以确保各服务器时间一致。
-- 数据库: 用于获取 workId，目前支持 MySql，后续计划支持其他数据库。
+## 2. 核心特性
 
-## 1.4. 类雪花模式位定义
+- **零 RPC 嵌入式发号**：以 Go 包集成在服务进程内部，本地内存位运算生成 `int64` 正整数，无远程调用链路损耗。
+- **WorkerId 自动分配与容器友好**：基于 **MySQL** 或 **PostgreSQL** 实现乐观锁抢占、公平轮转与定时心跳保活，无需额外中间件，天然适配 Docker / Kubernetes 动态扩缩容与滚动发布。
+- **灵活可配的 64 位位宽布局**：支持毫秒、秒、分钟、小时、天 5 种时间粒度，可自定义时间戳位、WorkerId 位与尾位长度，轻松适配不同 QPS、使用年限以及 JavaScript 53 位安全整数限制。
+- **时钟回拨容错**：内置 1 bit 时间回拨轮转位，单次时钟回拨时自动翻转继续发号，避免服务抖动（同一时间片内仅允许回拨一次）。
+- **租约安全熔断（防脑裂）**：后台每 30 秒续期心跳，本地维护 90 秒单调时钟租约截止时间；若心跳持续失败或槽位被抢占，立即熔断拒绝发号并返回 `consts.ErrMsgWorkerLeaseLost`。
+- **优雅关闭与槽位释放**：提供 `raindrop.Close(ctx)`，停机时立即停止发号与心跳、排空在途请求，并在毫秒/秒粒度下安全跨过已发号时间片后主动释放数据库槽位及关闭连接池。
+- **按业务编号序列隔离**：支持 `NewIdByCode` / `NewIdContextByCode`，不同业务编号独立维护锁、时间序列、回拨位与流水号，容量互不挤占。
+- **可选尾部预留位**：支持 `0 ~ 5` bit 固定预留尾位，适用于未来调整位宽、平滑切换其他发号器或标识不同数据中心。
+- **幂等自动建表与凭据脱敏**：首次启动自动检测并幂等建表/初始化槽位，启动日志自动脱敏数据库连接串密码。
 
-目前雪花算法的定义如下:
+---
 
-| 1 bit    | 41 bit     | 5 bit       | 5 bit  | 12 bit       |
-| :------- | :--------- | :---------- | :----- | ------------ |
-| 符号位 0 | 毫秒级时间 | 数据中心 id | workId | 毫秒内流水号 |
+## 3. 运行前置条件
 
-本项目类雪花算法模式，总长度也是 64 位，定义如下:
+- **Go 版本**：Go `1.24` 及以上。
+- **时间同步**：应用服务器与数据库服务器必须开启 NTP / Chrony 时间同步。启动时会校验应用与数据库的时间差，若超过 **30 秒** 将直接中止初始化（`panic`）。
+- **数据库**：支持 **MySQL** 与 **PostgreSQL**。发号器仅在启动抢占与每 30 秒一次的主键心跳更新时访问数据库（MySQL 侧最大连接池限制为 `MaxOpenConns=3, MaxIdleConns=2`），对数据库负载极低。
 
-| 1 bit    | [15 - 55] bit | [3 - 10] bit | 1 bit          | 剩余长度       | [0 - 5] bit |
-| :------- | :------------ | :----------- | :------------- | :------------- | :---------- |
-| 符号位 0 | 时间戳        | workId       | 时间回拨轮转位 | 时间戳内流水号 | 可选预留位  |
+---
 
-### 1.4.1. Bit 位说明
+## 4. 类雪花模式位定义
 
-#### 1.4.1.1. 符号位
+原生 Twitter Snowflake 的 64 位布局如下：
 
-符号位: 固定为 0，确保生成为正数。
+| 1 bit | 41 bit | 5 bit | 5 bit | 12 bit |
+| :---- | :----- | :---- | :---- | :----- |
+| 符号位 `0` | 毫秒级时间戳 | 数据中心 ID | WorkerId | 毫秒内流水号 |
 
-#### 1.4.1.2. 时间戳位
+Raindrop 类雪花模式同样为 64 位有符号正整数（有效位宽 63 bit），结构高度可配置：
 
-基于配置定义时间单位的时间戳，允许自定义长度，目前时间单位支持: 毫秒、秒、分钟、小时、天。
+| 1 bit | `[15 - 55]` bit | `[3 - 10]` bit | 1 bit | 剩余长度（`>= 1` bit） | `[0 - 5]` bit |
+| :---- | :-------------- | :------------- | :---- | :--------------------- | :------------ |
+| 符号位 `0` | 时间戳（`TimeStamp`） | 节点位（`WorkerId`） | 时间回拨轮转位（`TimeBack`） | 时间片内流水号（`Sequence`） | 可选预留位（`EndBits`） |
 
-每种单位，限制时间戳位的最小值和最大值，定义如下:
+### 4.1 位段详细说明
 
-| 毫秒     | 秒       | 分钟     | 小时     | 天       |
-| :------- | :------- | :------- | :------- | :------- |
-| [41, 55] | [31, 55] | [25, 50] | [19, 45] | [15, 40] |
+#### 1. 符号位（1 bit）
 
-如果希望生成的 ID 数值较小，那么可以考虑定义较长的时间戳位，但需要注意的是**给流水号位留足阈值，避免同一时间戳超过最大流水号**。
+固定为 `0`，确保生成的 `int64` 恒为正数。
 
-各时间单位位长度可使用时长，供参考:
+#### 2. 时间戳位（15 - 55 bit）
 
-毫秒
+记录当前时间相对 `StartTimeStamp` 换算到目标 `TimeUnit` 后的差值。目前支持 5 种时间单位，各自允许的 `TimeStampLength` 范围及流水号耗尽策略如下：
 
-| 41 bit  | 42 bit | 43 bit | 44 bit | 45 bit  | 46 bit  | 47 bit  | 48 bit  | 49 bit   | 55 bit     |
-| :------ | :----- | :----- | :----- | :------ | :------ | :------ | :------ | :------- | :--------- |
-| 69.7 年 | 139 年 | 278 年 | 557 年 | 1115 年 | 2231 年 | 4462 年 | 8925 年 | 17851 年 | 1142465 年 |
+| `TimeUnit` 值 | 常量 | 时间单位 | `TimeStampLength` 允许范围 | 流水号耗尽时的行为 |
+| :---: | :--- | :---: | :---: | :--- |
+| `1` | `consts.TimeUnitMillisecond` | 毫秒 | `[41, 55]` | 短暂等待下一毫秒（支持 `ctx.Done()` 与租约熔断） |
+| `2` | `consts.TimeUnitSecond` | 秒 | `[31, 55]` | 短暂等待下一秒（支持 `ctx.Done()` 与租约熔断） |
+| `3` | `consts.TimeUnitMinute` | 分钟 | `[25, 50]` | 不等待，直接返回 `consts.ErrMsgIdSeqReachesMaxValueError` |
+| `4` | `consts.TimeUnitHour` | 小时 | `[19, 45]` | 不等待，直接返回 `consts.ErrMsgIdSeqReachesMaxValueError` |
+| `5` | `consts.TimeUnitDay` | 天 | `[15, 40]` | 不等待，直接返回 `consts.ErrMsgIdSeqReachesMaxValueError` |
 
-秒
+> 若希望生成的 ID 数值更小（如适配前端 JavaScript），可以适当增大 `TimeStampLength`（利用高位补零压缩低位总宽），但务必**为流水号位留足长度，避免单时间片内流水号耗尽**。
 
-| 31 bit | 32 bit | 33 bit | 34 bit | 35 bit  | 36 bit  | 37 bit  | 38 bit  | 39 bit   | 55 bit        |
-| :----- | :----- | :----- | :----- | :------ | :------ | :------ | :------ | :------- | :------------ |
-| 68 年  | 136 年 | 272 年 | 544 年 | 1089 年 | 2179 年 | 4358 年 | 8716 年 | 17432 年 | 1142465658 年 |
+#### 3. WorkerId 位（3 - 10 bit）
 
-分钟
+用于标识工作节点，长度支持 `3 ~ 10` bit。配置校验允许的节点 ID 范围为 `0 ~ (1 << WorkIdLength) - 1`（习惯从 `1` 开始分配时可用 `1 ~ (1 << WorkIdLength) - 1`）：
 
-| 25 bit | 26 bit | 27 bit | 28 bit | 29 bit  | 30 bit  | 31 bit  | 32 bit  | 33 bit   | 50 bit        |
-| :----- | :----- | :----- | :----- | :------ | :------ | :------ | :------ | :------- | :------------ |
-| 63 年  | 127 年 | 255 年 | 510 年 | 1021 年 | 2042 年 | 4085 年 | 8171 年 | 16343 年 | 2142123110 年 |
+| 位宽 | 允许 ID 范围 | 最大槽位数（从 0 起 / 从 1 起） |
+| :--: | :----------: | :-----------------------------: |
+| 3 bit | `0 ~ 7` | 8 / 7 节点 |
+| 4 bit | `0 ~ 15` | 16 / 15 节点 |
+| 5 bit | `0 ~ 31` | 32 / 31 节点 |
+| 6 bit | `0 ~ 63` | 64 / 63 节点 |
+| 7 bit | `0 ~ 127` | 128 / 127 节点 |
+| 8 bit | `0 ~ 255` | 256 / 255 节点 |
+| 9 bit | `0 ~ 511` | 512 / 511 节点 |
+| 10 bit | `0 ~ 1023` | 1024 / 1023 节点 |
 
-小时
+> 由于心跳超时回收窗口的存在，建议将 `[ServiceMinWorkId, ServiceMaxWorkId]` 的槽位总数配置为**实际并发服务节点数的 2 倍及以上**，以便重启与滚动升级时平稳轮转。
 
-| 19 bit | 20 bit | 21 bit | 22 bit | 23 bit | 24 bit  | 25 bit  | 26 bit  | 27 bit   | 45 bit        |
-| :----- | :----- | :----- | :----- | :----- | :------ | :------ | :------ | :------- | :------------ |
-| 59 年  | 119 年 | 239 年 | 478 年 | 957 年 | 1915 年 | 3830 年 | 7660 年 | 15321 年 | 4016480832 年 |
+#### 4. 时间回拨轮转位（1 bit）
 
-天
+固定 1 bit，初始值由 `TimeBackBitValue` 指定（`0` 或 `1`，默认 `0`）。当检测到系统时钟早于上一次发号时间片时，该位自动执行异或翻转（`0 -> 1` 或 `1 -> 0`），并记录错误日志，从而在不阻塞业务的前提下继续生成不重复的 ID。
 
-| 15 bit | 16 bit | 17 bit | 18 bit | 19 bit  | 20 bit  | 21 bit  | 22 bit   | 23 bit   | 40 bit        |
-| :----- | :----- | :----- | :----- | :------ | :------ | :------ | :------- | :------- | :------------ |
-| 89 年  | 179 年 | 359 年 | 718 年 | 1436 年 | 2872 年 | 5745 年 | 11491 年 | 22982 年 | 3012360624 年 |
+> **注意**：受限于 1 bit 状态空间，**同一时间片内不允许连续回拨两次**。
 
-#### 1.4.1.3. WorkerId 位
+#### 5. 流水号位（剩余长度，至少 1 bit）
 
-用来定义存放 workerId 的长度，长度支持 3 - 10 bit。由于存在心跳时间占用，因此建议设置长度比实际工作节点大一倍，以供进行轮转。
+同一节点、同一时间片内的自增序号，取值范围 `[0, (1 << seqLength) - 1]`，长度计算公式为：
 
-工作节点各长度最大支持数量参考:
+```text
+seqLength = 63 - TimeStampLength - WorkIdLength - 1 (时间回拨位) - EndBitsLength
+```
 
-| 3 bit  | 4 bit   | 5 bit   | 6 bit   | 7 bit    | 8 bit    | 9 bit    | 10 bit    |
-| :----- | :------ | :------ | :------ | :------- | :------- | :------- | :-------- |
-| 7 节点 | 15 节点 | 31 节点 | 63 节点 | 127 节点 | 255 节点 | 511 节点 | 1023 节点 |
+例如：`TimeUnit = 秒`、`TimeStampLength = 40`、`WorkIdLength = 6`、`EndBitsLength = 1` 时，`seqLength = 63 - 40 - 6 - 1 - 1 = 15` bit，单节点每秒最多可生成 `2^15 = 32,768` 个 ID（序号 `0 ~ 32767`）。
 
-#### 1.4.1.4. 时间回拨轮转位
+#### 6. 可选预留位（0 - 5 bit）
 
-长度为 1bit，用于当时间回拨时轮转，默认为 0。例如当时间回拨时，该位会从 0 置为 1，当时间再次回拨时，该位将从 1 再次置为 0。
+位于 ID 最低位，长度范围 `0 ~ 5` bit（为 `0` 时不占位，建议设为 `1` bit 且值为 `0`）。典型用途包括：
 
-需要注意的是，**由于策略限制，同一时刻不允许回拨两次**。
+- 未来调整各位段长度时，更改该固定位的值，确保新旧规则生成的 ID 绝不碰撞；
+- 迁移或切换至其他 ID 生成器时，通过区分该位避免冲突；
+- 作为多数据中心或多环境的静态标识位。
 
-#### 1.4.1.5. 流水号位
+### 4.2 各时间单位可用年限参考
 
-流水号位用于同一时间戳下的 id 获取流水。**请根据使用场景预留好流水号长度**。
+**毫秒（`TimeUnitMillisecond = 1`）**
 
-`流水号位的长度` = `64` - `1(符号位)` - `时间戳位数` - `workerId位数` - `1(时间回拨轮转位)` - `1(预留位)`
+| 41 bit | 42 bit | 43 bit | 44 bit | 45 bit | 46 bit | 47 bit | 48 bit | 49 bit | 55 bit |
+| :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- |
+| ~69.7 年 | ~139 年 | ~278 年 | ~557 年 | ~1,115 年 | ~2,231 年 | ~4,462 年 | ~8,925 年 | ~17,851 年 | ~1,142,465 年 |
 
-各位数支持数量参考 workerId 表格。
+**秒（`TimeUnitSecond = 2`）**
 
-#### 1.4.1.6. 可选预留位
+| 31 bit | 32 bit | 33 bit | 34 bit | 35 bit | 36 bit | 37 bit | 38 bit | 39 bit | 55 bit |
+| :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- |
+| ~68 年 | ~136 年 | ~272 年 | ~544 年 | ~1,089 年 | ~2,179 年 | ~4,358 年 | ~8,716 年 | ~17,432 年 | ~1,142,465,658 年 |
 
-该预留位是可选的，如果不需要可以设置长度为`0`，长度范围支持 `0-5` bit。建议设置长度为 `1` bit 值为 `0`。可以支持多种用途，例如:
+**分钟（`TimeUnitMinute = 3`）**
 
-- 调整各位长度时，可以将该位置为 1，以确保 ID 生成不重复；
-- 更换其他 ID 生成器时，可以将该位强制置为 1，以确保生成的 ID 不重复；
-- 可以支持不同数据中心的 ID 标识；
+| 25 bit | 26 bit | 27 bit | 28 bit | 29 bit | 30 bit | 31 bit | 32 bit | 33 bit | 50 bit |
+| :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- |
+| ~63 年 | ~127 年 | ~255 年 | ~510 年 | ~1,021 年 | ~2,042 年 | ~4,085 年 | ~8,171 年 | ~16,343 年 | ~2,142,123,110 年 |
 
-## 1.5. 配置项说明
+**小时（`TimeUnitHour = 4`）**
 
-- `IdMode`: Id 生成模式， `Snowflake`: 雪花算法；`NumberSection`: 号段模式，目前仅支持 `Snowflake`，必填；
-- `DbConfig`: 数据库配置，必填；
-    - `DbType`: 数据库类型，`mysql`、`postgresql`，目前仅支持 `mysql`；
-    - `DbUrl`: 数据库连接，格式: `{user}:{password}@({host}:{port})/{dbName}?charset=utf8mb4&parseTime=True&loc={Asia%2FShanghai}`；
-    - `TableName`: 自定义工作节点表名，默认为:`soc_raindrop_worker`；
-- `Logger`: 日志，非必填；
-- `ServicePort`: 服务监听端口，非必填；
-- `PriorityEqualCodeWorkId`: 优先相同 code 的 workerId(毫秒，秒单位场景下生效)，默认: `false`。code 格式为: `{内网 ip}:{ServicePort}#{Mac 地址}`;
-- `TimeUnit`: 时间戳单位，必填；
-    - 1: 毫秒（可能会有闰秒问题）；
-    - 2: 秒，默认；
-    - 3: 分钟；
-    - 4: 小时，间隔过大不建议选择；
-    - 5: 天，间隔过大不建议选择；
-- `StartTimeStamp`: 起始时间，时间戳从该时间开始计时，必填;
-- `timeStampLength`: 时间戳位数，请根据不同时间单位设置合理长度，必填；
-- `workIdLength`: 工作节点 id 长度，取值范围 3 - 10 位，必填；
-- `ServiceMinWorkId`: 服务的最小工作节点 id，默认 1，需在 workIdLength 的定义范围内，最大值最小值用于不同数据中心的隔离。
-- `ServiceMaxWorkId`: 服务的最大工作节点 id，默认 workIdLength 的最大值，需在 workIdLength 的定义范围内。
-- `TimeBackBitValue`: 时间回拨位初始值，支持 `0` 或 `1`，默认： `0`；
-- `EndBitsLength`: 可选预留位长度，支持`0`-`5`, 如果不需要可以设置为 `0`, 建议设置为 `1`
-- `EndBitsValue`: 最后预留位的值，设置固定值，默认： `0`；
+| 19 bit | 20 bit | 21 bit | 22 bit | 23 bit | 24 bit | 25 bit | 26 bit | 27 bit | 45 bit |
+| :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- |
+| ~59 年 | ~119 年 | ~239 年 | ~478 年 | ~957 年 | ~1,915 年 | ~3,830 年 | ~7,660 年 | ~15,321 年 | ~4,016,480,832 年 |
 
-### 1.5.1. 提示及建议
+**天（`TimeUnitDay = 5`）**
 
-1. 由于 `流水号位的长度` = `64` - `1(符号位)` - `时间戳位数` - `workerId位数` - `1(时间回拨轮转位)` - `1(预留位)`，因此在设置的时候**需要评估在时间区间内是否存在流水号用尽的情况**。
-2. `ServiceMinWorkId` 和 `ServiceMaxWorkId` 区间数量建议设置为服务节点数的两倍，以供 `PriorityEqualCodeWorkId` 为 `false` 时可能的重启后轮转。
-3. 项目第一次启动时会判断依赖的表是否存在，如果不存在会自动创建表，同时根据 `ServiceMinWorkId` 和 `ServiceMaxWorkId` 初始化数据。如果表已存在则不会进行初始化。项目运行过程中不会主动创建新的 worker 信息。
+| 15 bit | 16 bit | 17 bit | 18 bit | 19 bit | 20 bit | 21 bit | 22 bit | 23 bit | 40 bit |
+| :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- | :----- |
+| ~89 年 | ~179 年 | ~359 年 | ~718 年 | ~1,436 年 | ~2,872 年 | ~5,745 年 | ~11,491 年 | ~22,982 年 | ~3,012,360,624 年 |
 
-#### 1.5.1.1. 关于 Js 最大值问题
+### 4.3 兼容 JavaScript 最大安全整数建议
 
-Js 表示数字的最大值为：9007199254740992，即 2 的 53 次方。
+JavaScript `Number` 类型的最大安全整数为 $2^{53} - 1 = 9007199254740991$（超过 $2^{53} = 9007199254740992$ 将发生精度丢失）。
 
-为了避免生成的 ID 在一定时间范围内超过该数值，那么可以考虑扩大 `TimeStampLength` 的值，比较合理的设置为 `TimeStampLength - (63 - 53)` 的位数长度仍然能维持较长时间的 ID 生成。因此如果时间单位是毫秒时`TimeStampLength`建议至少定义为 `50`，如果时间单位是秒时 `TimeStampLength` 建议至少定义为 `40`。
+由于 Raindrop 将时间戳置于最高有效位，只要时间戳实际数值的高位保持为 `0`，整个 64 位整数即可落在 53 位精度以内。通过增大 `TimeStampLength`，只需确保 `TimeStampLength - (63 - 53)` 位仍满足预期业务年限即可：
 
-## 1.6. 接入集成
+- **毫秒粒度**：建议 `TimeStampLength >= 50`（低 40 位约 **34.8 年** 内不超过 JS 安全整数，剩余位宽 `63 - 50 = 13` bit 分配给 WorkerId、回拨位、流水号与预留位）。
+- **秒粒度**：建议 `TimeStampLength >= 40`（低 30 位约 **34 年** 内不超过 JS 安全整数，剩余 `23` bit 可分配给 WorkerId、流水号等，空间非常充裕）。
+
+---
+
+## 5. WorkerId 协调、心跳与优雅关闭机制
+
+1. **节点唯一标识（`workerCode`）**：
+   启动时自动采集本机信息生成，格式为：
+   ```text
+   {内网IP}#{ServicePort}#{TimeUnit}#{首个网卡MAC地址}
+   ```
+2. **空闲槽位判定与公平轮转**：
+   - 统一以 **数据库时钟 `NOW()`** 计算空闲判定阈值，消除多节点时钟偏差影响。
+   - 基础回收窗口为 **120 秒**（`4 * 30s` 心跳周期）；对于分钟、小时、天粒度，额外增加 1 分钟、1 小时、24 小时安全缓冲，防止同一时间片内槽位被其他节点复用导致 ID 碰撞。
+   - 查询空闲槽位按 `heartbeat_time ASC` 排序，最久未使用的槽位优先被抢占，并使用 `version` 乐观锁 CAS 防止并发冲突。
+3. **心跳续约与 90 秒租约熔断**：
+   - 激活成功后，后台协程每 **30 秒** 更新一次 `heartbeat_time`。
+   - 本地同时维护 **90 秒** 单调时钟租约有效期（`120s` 回收窗口扣除 `30s` 安全缓冲，免疫墙上时钟跳变）。一旦心跳续期失配（槽位被抢占）或连续失败超过 90 秒，立即停止发号并返回 `consts.ErrMsgWorkerLeaseLost`，杜绝脑裂产生重复 ID。
+4. **启动重试等待**：
+   - 当集群滚动更新暂时无空闲槽位时，可通过 `WorkerActivateTimeout`（或传入带 deadline 的 `ctx`）配合 `WorkerActivateRetryInterval`（默认 `2s`）自动轮询等待，无需业务自行重试。
+5. **优雅关闭（`Close`）与快速复用**：
+   - 服务退出前调用 `raindrop.Close(ctx)`：立即置租约失效、停止心跳并排空在途发号；在毫秒/秒粒度且本租约周期未发生时钟回拨时，等待严格跨过已发号最大时间片后主动释放数据库槽位（将 `heartbeat_time` 回退 50 秒，相对 120 秒过期窗口为异机保留 70 秒跨机时钟安全冷却期，避免插队至长期冷槽位前）并关闭连接池。
+   - 若开启 `PriorityEqualCodeWorkId = true`（毫秒/秒粒度生效），同节点平滑重启后可零冷却直接复用先前释放的 `WorkerId`；若旧槽位仍在活跃窗口内，则安全降级选取其他空闲槽位。
+6. **区间隔离**：
+   - 多个数据中心或服务集群共用同一张工作节点表时，可通过配置互不重叠的 `[ServiceMinWorkId, ServiceMaxWorkId]` 实现严格隔离。
+
+---
+
+## 6. 配置项说明
+
+核心配置结构为 `config.RainDropConfig`（定义见 [config/config.go](./config/config.go)）：
+
+| 配置项 | 类型 | 必填 | 默认值 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| `IdMode` | `string` | 否 | `"snowflake"` | ID 生成模式，大小写不敏感。目前仅支持 `snowflake`（`numbersection` 暂未实现，传入将报错） |
+| `DbConfig.DbType` | `string` | 否 | `"mysql"` | 数据库类型，大小写不敏感，支持 `mysql` 与 `postgresql` |
+| `DbConfig.DbUrl` | `string` | **是** | — | 数据库连接串。<br>MySQL 示例：`user:pass@tcp(127.0.0.1:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local`<br>PostgreSQL 支持 `postgres://...`、`postgresql://...` 或 libpq `host=... port=... user=... password=... dbname=...` |
+| `DbConfig.TableName` | `string` | 否 | `"soc_raindrop_worker"` | 自定义工作节点表名，须匹配正则 `^[a-zA-Z_][a-zA-Z0-9_]{0,50}$` |
+| `Logger` | `logger.ILogger` | 否 | 默认 stdout Logger | 自定义日志实例；未传入时默认使用 `Info` 级别带颜色的标准输出 Logger |
+| `ServicePort` | `int` | 否 | `0` | 服务监听端口（`0 ~ 65535`），参与生成节点标识 `workerCode` |
+| `PriorityEqualCodeWorkId` | `bool` | 否 | `false` | 毫秒/秒粒度下，当同 `code` 的历史槽位已过安全窗口或经 `Close` 优雅释放时优先复用 |
+| `TimeUnit` | `consts.TimeUnit` | **是** | — | 时间戳单位：`1` 毫秒、`2` 秒、`3` 分钟、`4` 小时、`5` 天 |
+| `StartTimeStamp` | `time.Time` | **是** | — | 纪元起始时间，不可为零值且不得晚于当前时间，且当前时间差不得超过 `TimeStampLength` 上限 |
+| `TimeStampLength` | `int` | **是** | — | 时间戳位宽，须符合对应 `TimeUnit` 的允许范围（见 4.1 节） |
+| `WorkIdLength` | `int` | **是** | — | 工作节点位宽，范围 `3 ~ 10` bit |
+| `ServiceMinWorkId` | `int64` | **是*** | `0` | 本服务允许分配的最小 WorkerId，须满足 `0 <= ServiceMinWorkId <= ServiceMaxWorkId <= (1<<WorkIdLength)-1` |
+| `ServiceMaxWorkId` | `int64` | **是*** | `0` | 本服务允许分配的最大 WorkerId（注意：Go 零值为 `0`，若不显式设置则仅允许使用槽位 `0`） |
+| `TimeBackBitValue` | `int` | 否 | `0` | 时间回拨位初始值，仅支持 `0` 或 `1` |
+| `EndBitsLength` | `int` | 否 | `0` | 可选尾部预留位长度，支持 `0 ~ 5`（建议设为 `1`） |
+| `EndBitsValue` | `int` | 否 | `0` | 预留位固定值，范围 `[0, (1<<EndBitsLength)-1]`；`EndBitsLength == 0` 时自动置为 `0` |
+| `WorkerActivateTimeout` | `time.Duration` | 否 | `0` | 启动无空闲槽位时的最大等待重试时长（须 `>= 0`）；为 `0` 且 `ctx` 无 deadline 时不等待 |
+| `WorkerActivateRetryInterval` | `time.Duration` | 否 | `2s` | 启动无空闲槽位时的重试轮询间隔（须 `>= 0`） |
+
+> \* 注：`ServiceMinWorkId` 与 `ServiceMaxWorkId` 在 Go 中零值为 `0`。虽然 `[0, 0]` 可通过校验，但仅对应 1 个槽位；生产环境请务必显式配置（例如 `WorkIdLength: 5, ServiceMinWorkId: 1, ServiceMaxWorkId: 31`）。
+
+---
+
+## 7. 接入集成指南
+
+### 7.1 安装
+
+```bash
+go get github.com/treeyh/raindrop
+```
+
+### 7.2 快速开始（MySQL / PostgreSQL）
+
+以下示例展示如何初始化 Raindrop、生成全局唯一 ID，并在进程退出时优雅释放槽位：
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/treeyh/raindrop"
+	"github.com/treeyh/raindrop/config"
+	"github.com/treeyh/raindrop/consts"
+)
+
+func main() {
+	ctx := context.Background()
+
+	conf := config.RainDropConfig{
+		IdMode: consts.IdModeSnowflake,
+		DbConfig: config.RainDropDbConfig{
+			// MySQL 示例：
+			DbType: consts.DbTypeMySql,
+			DbUrl:  "root:password@tcp(127.0.0.1:3306)/raindrop_db?charset=utf8mb4&parseTime=True&loc=Local",
+
+			// 如使用 PostgreSQL，切换为以下配置即可：
+			// DbType: consts.DbTypePostgreSQL,
+			// DbUrl:  "postgres://postgres:password@127.0.0.1:5432/raindrop_db?sslmode=disable",
+
+			// 可选：自定义表名，默认为 soc_raindrop_worker
+			TableName: "soc_raindrop_worker",
+		},
+		ServicePort:                 8080,
+		TimeUnit:                    consts.TimeUnitSecond,
+		StartTimeStamp:              time.Date(2024, 1, 1, 0, 0, 0, 0, time.Local),
+		TimeStampLength:             40, // 兼容 JS 53-bit 安全整数（约 34 年）
+		WorkIdLength:                5,  // 支持最多 31 个节点（1~31）
+		ServiceMinWorkId:            1,
+		ServiceMaxWorkId:            31,
+		PriorityEqualCodeWorkId:     true,
+		TimeBackBitValue:            0,
+		EndBitsLength:               1,
+		EndBitsValue:                0,
+		WorkerActivateTimeout:       30 * time.Second,
+		WorkerActivateRetryInterval: 2 * time.Second,
+	}
+
+	// 初始化发号器（若配置错误、DB 不可达、时钟偏差超 30s 或无可用槽位，将触发 panic）
+	raindrop.Init(ctx, conf)
+
+	// 服务退出时优雅释放 WorkerId 并关闭数据库连接池
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := raindrop.Close(closeCtx); err != nil {
+			log.Printf("raindrop close error: %v", err)
+		}
+	}()
+
+	// 生成全局递增唯一 ID
+	id, err := raindrop.NewId()
+	if err != nil {
+		log.Fatalf("generate id failed: %v", err)
+	}
+	fmt.Println("generated id:", id)
+
+	// 支持传入 context（便于超时控制与日志追踪）
+	reqCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	id2, err := raindrop.NewIdContext(reqCtx)
+	if err != nil {
+		log.Fatalf("generate id with context failed: %v", err)
+	}
+	fmt.Println("generated id2:", id2)
+}
+```
+
+### 7.3 按业务编号独立发号
+
+不同业务（如订单、用户、流水）可以通过 `NewIdByCode` / `NewIdContextByCode` 使用独立的序列空间，互不抢占单时间片流水号上限：
+
+```go
+orderID, err := raindrop.NewIdByCode("order")
+if err != nil {
+	log.Fatalf("generate order id failed: %v", err)
+}
+
+paymentID, err := raindrop.NewIdContextByCode(ctx, "payment")
+if err != nil {
+	log.Fatalf("generate payment id failed: %v", err)
+}
+```
+
+> **注意**：`NewIdByCode` 仅保证**相同 `code` 内**生成的 ID 唯一且递增；不同 `code` 之间可能在同一时间片生成相同数值的 ID（如订单表主键与支付表主键可各自独立使用）。
+
+### 7.4 自定义日志接入
+
+Raindrop 提供了 [logger.ILogger](./logger/logger.go) 与 [logger.IWriter](./logger/logger.go) 接口，可轻松接入宿主项目的日志框架（如 `zap`、`slog`、`zerolog`、`logrus` 等）：
+
+**方式一：实现 `logger.IWriter`（最简接入）**
+
+```go
+type stdWriter struct{}
+
+func (w *stdWriter) Printf(ctx context.Context, msg string, data ...interface{}) {
+	log.Printf("%s %v", msg, data)
+}
+
+conf.Logger = logger.New(&stdWriter{}, logger.Info, false)
+```
+
+**方式二：实现完整的 `logger.ILogger` 接口**
+
+实现 `LogMode`、`GetLogLevel`、`Debug`、`Info`、`Warn`、`Error`、`Fatal` 7 个方法后直接赋值给 `conf.Logger`。
+
+> 注意：`Init` 遇到致命错误时会调用 `Logger.Fatal`，请确保自定义 `Fatal` 实现会中断初始化流程（默认实现执行 `panic(msg)`）。
+
+### 7.5 数据库表初始化与手工建表
+
+首次调用 `raindrop.Init` 时，Raindrop 会自动检查目标表是否存在：
+
+- **表不存在**：自动幂等建表，并幂等预插入 `[ServiceMinWorkId, ServiceMaxWorkId]` 范围内的所有槽位记录（多副本同时冷启动安全）。
+- **表已存在且目标区间有记录**：直接跳过建表与插入，兼容无 DDL 权限的最小权限数据库账号。
+- **表已存在但目标区间为空**：自动幂等补齐该区间的槽位记录。
+
+如果生产环境禁止应用执行 DDL，或需要**在已有表中扩容新的 WorkerId 区间**，可参考仓库内置的 SQL 脚本手动初始化或追加记录：
+
+- MySQL：[sql/init_mysql.sql](./sql/init_mysql.sql)
+- PostgreSQL：[sql/init_postgresql.sql](./sql/init_postgresql.sql)
+
+### 7.6 公开 API 一览
+
+所有对外入口均位于 `package raindrop`（[raindrop.go](./raindrop.go)）：
+
+| 函数签名 | 说明 |
+| :--- | :--- |
+| `Init(ctx context.Context, conf config.RainDropConfig)` | 初始化发号器并启动后台心跳协程；初始化失败触发 `Logger.Fatal`（默认 `panic`） |
+| `NewId() (int64, error)` | 使用 `context.Background()` 生成全局唯一递增 ID |
+| `NewIdContext(ctx context.Context) (int64, error)` | 带上下文生成全局唯一递增 ID（支持超时取消） |
+| `NewIdByCode(code string) (int64, error)` | 按业务编号 `code` 独立生成唯一递增 ID |
+| `NewIdContextByCode(ctx context.Context, code string) (int64, error)` | 带上下文按业务编号 `code` 独立生成唯一递增 ID |
+| `Close(ctx context.Context) error` | 优雅关闭发号器：停止发号与心跳、主动释放 DB 槽位并关闭数据库连接池（幂等） |
+
+### 7.7 常见错误说明
+
+错误常量定义于 [consts/errors.go](./consts/errors.go)：
+
+| 错误常量 | 触发场景与处理建议 |
+| :--- | :--- |
+| `consts.ErrMsgDatabaseServerTimeInterval` | 应用与数据库时钟偏差超过 30 秒，检查并修复 NTP 同步 |
+| `consts.ErrMsgWorkersNotAvailable` | `[ServiceMinWorkId, ServiceMaxWorkId]` 内无空闲槽位；检查槽位容量是否充足，或配置 `WorkerActivateTimeout` 等待旧节点释放 |
+| `consts.ErrMsgWorkerLeaseLost` | 心跳续约失配或超过 90 秒未成功续期导致租约熔断；检查数据库连通性，必要时触发告警并重新初始化或重启实例 |
+| `consts.ErrMsgIdSeqReachesMaxValueError` | 分钟/小时/天粒度下单时间片流水号已耗尽；需缩短 `TimeStampLength` 或 `WorkIdLength` 以增加流水号位宽，或改用更细时间粒度 |
+| `consts.ErrMsgTimeStampOutOfRangeError` | 当前时间早于 `StartTimeStamp` 或超出 `TimeStampLength` 可表示范围 |
+| `consts.ErrMsgStartTimeStampError` | `StartTimeStamp` 为零值或晚于当前时间 |
+
+---
+
+## 8. 生产运维与最佳实践
+
+1. **槽位规划为实例数的 2 倍**：容器发生 OOM / 强杀等非优雅退出时，旧槽位需等待 120 秒（粗粒度更长）才会被判定为空闲。将槽位数量规划为峰值实例数的 2 倍以上可确保滚动更新与故障重启无阻塞。
+2. **配合 `Close(ctx)` 实现无损滚动发布**：在服务优雅退出钩子（如捕获 `SIGINT`/`SIGTERM`）中调用 `raindrop.Close(ctx)`，并结合 `PriorityEqualCodeWorkId: true` 或 `WorkerActivateTimeout`，显著降低发布期槽位占用。
+3. **槽位扩容需手工插表**：工作节点表存在且非空后，调大 `ServiceMaxWorkId` 不会自动向表内追加新行，请提前手工 `INSERT` 新增的 `id` 记录（`heartbeat_time` 设为过去时间，如 `'2023-01-01 00:00:00'`）。
+4. **评估单时间片峰值吞吐**：修改 `TimeStampLength`（特别是为了兼容 JS 53-bit 调大时间戳位宽）或使用分钟/小时/天粒度时，务必核算 `2^seqLength` 是否覆盖单节点峰值 QPS。
+5. **进程内全局单例**：当前版本为包级全局单例模型，单进程建议只初始化一次；若重复调用 `Init`，内部会自动停止旧心跳并切换配置。
+6. **避免线上修改已生效的位宽参数**：一旦业务已产生历史 ID，如确需调整位段长度，请通过修改 `EndBitsValue` 隔离新旧 ID 空间，确保全局不重复。
+
+---
+
+## 9. 运行测试
+
+**主模块离线单元测试**（无需外部数据库）：
+
+```bash
+go test -race -shuffle=on ./...
+```
+
+**数据库集成测试**（位于独立子模块 [tests/](./tests/)，需通过环境变量提供测试库连接）：
+
+```bash
+cd tests
+RAINDROP_TEST_DB_TYPE=postgresql \
+RAINDROP_TEST_DB_URL="postgres://user:password@127.0.0.1:5432/raindrop_test?sslmode=disable" \
+RAINDROP_TEST_TABLE_NAME=soc_raindrop_worker \
+go test -v -run 'TestGetDefaultWorkerId|TestMultipleGetWorkerId|TestSimpleNewIdByCode' .
+```
+
+支持 `RAINDROP_TEST_DB_TYPE=mysql` 或 `postgresql`；`RAINDROP_TEST_TABLE_NAME` 可选（默认 `soc_raindrop_worker`）。注意：`tests/new_id_test.go` 中包含长稳与压测用例（如 `TestSimpleLongTimeNewId`、`TestBenchmarkNewId`、`TestTicketInterval`），建议按 `-run` 按需指定执行。
+
+---
+
+## 10. 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
