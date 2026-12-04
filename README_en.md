@@ -434,7 +434,16 @@ Error values are defined in [consts/errors.go](./consts/errors.go):
 go test -race -shuffle=on ./...
 ```
 
-**Database integration tests** (located in the standalone [tests/](./tests/) submodule; provide DB credentials via environment variables):
+**Database integration tests** (located in the standalone [tests/](./tests/) submodule; configured via `tests/test_config.local.json` or environment variables, with environment variables taking precedence):
+
+```bash
+cd tests
+cp test_config.example.json test_config.local.json
+# Edit test_config.local.json with your test DB credentials (gitignored via tests/.gitignore)
+go test -v -run 'TestMySqlDb_GetNowTime|TestGetDefaultWorkerId|TestMultipleGetWorkerId|TestSimpleNewIdByCode' .
+```
+
+Or pass credentials directly via environment variables (or set `RAINDROP_TEST_CONFIG` to a custom JSON path):
 
 ```bash
 cd tests

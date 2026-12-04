@@ -664,6 +664,26 @@ func TestMySqlUsesDbNowAndDelFlagAndRowsErrAndPoolBinding(t *testing.T) {
 	}, silent); !errors.Is(err, context.Canceled) {
 		t.Fatalf("InitMySqlDb must honor canceled ctx via PingContext, got: %v", err)
 	}
+
+	// 验证直接调用 InitMySqlDb / InitPostgreSqlDb 传 nil logger 且失败时不 panic，也不污染全局 db.log
+	prevSavedLog := log
+	if err := InitMySqlDb(ctx, config.RainDropDbConfig{
+		DbType:    "raindrop_fake_mysql",
+		DbUrl:     "dsn",
+		TableName: "bad;table",
+	}, nil); err == nil {
+		t.Fatal("expected invalid TableName error from InitMySqlDb with nil logger")
+	}
+	if err := InitPostgreSqlDb(ctx, config.RainDropDbConfig{
+		DbType:    consts.DbTypePostgreSQL,
+		DbUrl:     "postgres://u:p@127.0.0.1:1/db",
+		TableName: "bad;table",
+	}, nil); err == nil {
+		t.Fatal("expected invalid TableName error from InitPostgreSqlDb with nil logger")
+	}
+	if log != prevSavedLog {
+		t.Fatal("failed InitMySqlDb/InitPostgreSqlDb must not overwrite global db.log")
+	}
 }
 
 

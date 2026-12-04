@@ -3,7 +3,9 @@ package tests
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/treeyh/raindrop/config"
@@ -57,22 +59,66 @@ func getTestContext() context.Context {
 	return ctx
 }
 
+const defaultTestConfigFile = "test_config.local.json"
+
+func loadTestFileConfig() config.RainDropDbConfig {
+	cfgPath := strings.TrimSpace(os.Getenv("RAINDROP_TEST_CONFIG"))
+	if cfgPath == "" {
+		cfgPath = defaultTestConfigFile
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "raindrop tests: failed to read %s: %v\n", cfgPath, err)
+		}
+		return config.RainDropDbConfig{}
+	}
+	var cfg config.RainDropDbConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "raindrop tests: failed to parse %s: %v\n", cfgPath, err)
+		return config.RainDropDbConfig{}
+	}
+	return cfg
+}
+
 func getTestTableName() string {
 	if tbl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_TABLE_NAME")); tbl != "" {
+		return tbl
+	}
+	if tbl := strings.TrimSpace(loadTestFileConfig().TableName); tbl != "" {
 		return tbl
 	}
 	return tableName
 }
 
 func getTestConfig() config.RainDropDbConfig {
+	fileCfg := loadTestFileConfig()
+
 	dbType := strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_TYPE"))
+	if dbType == "" {
+		dbType = strings.TrimSpace(fileCfg.DbType)
+	}
 	if dbType == "" {
 		dbType = consts.DbTypePostgreSQL
 	}
+
+	dbUrl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_URL"))
+	if dbUrl == "" {
+		dbUrl = strings.TrimSpace(fileCfg.DbUrl)
+	}
+
+	tbl := strings.TrimSpace(os.Getenv("RAINDROP_TEST_TABLE_NAME"))
+	if tbl == "" {
+		tbl = strings.TrimSpace(fileCfg.TableName)
+	}
+	if tbl == "" {
+		tbl = tableName
+	}
+
 	return config.RainDropDbConfig{
 		DbType:    dbType,
-		DbUrl:     strings.TrimSpace(os.Getenv("RAINDROP_TEST_DB_URL")),
-		TableName: getTestTableName(),
+		DbUrl:     dbUrl,
+		TableName: tbl,
 	}
 }
 

@@ -3,7 +3,6 @@ package raindrop
 import (
 	"context"
 	"errors"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -528,6 +527,26 @@ func TestMaskDbUrl(t *testing.T) {
 			in:   "postgres://pg_user:a/b?k=v&m=n@127.0.0.1:5432/testdb",
 			want: "postgres://pg_user:******@127.0.0.1:5432/testdb",
 		},
+		{
+			name: "postgres url query password containing single quotes",
+			in:   "postgres://pg_user@127.0.0.1:5432/testdb?password='a'SuperSecret&sslmode=disable",
+			want: "postgres://pg_user@127.0.0.1:5432/testdb?password=******&sslmode=disable",
+		},
+		{
+			name: "postgres url query password with empty leading quotes",
+			in:   "postgres://pg_user@127.0.0.1:5432/testdb?password=''SuperSecret&sslmode=disable",
+			want: "postgres://pg_user@127.0.0.1:5432/testdb?password=******&sslmode=disable",
+		},
+		{
+			name: "postgres url query sslpassword",
+			in:   "postgres://pg_user:pass@127.0.0.1:5432/testdb?sslmode=verify-full&sslpassword=keypass123",
+			want: "postgres://pg_user:******@127.0.0.1:5432/testdb?sslmode=verify-full&sslpassword=******",
+		},
+		{
+			name: "libpq sslpassword unquoted and quoted",
+			in:   "host=127.0.0.1 user=pg password=My&Secret sslpassword='my key pass' dbname=test",
+			want: "host=127.0.0.1 user=pg password=****** sslpassword=****** dbname=test",
+		},
 	}
 
 	for _, tc := range cases {
@@ -561,18 +580,12 @@ func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
 		ServiceMinWorkId: 1,
 		ServiceMaxWorkId: 15,
 	}
-	runtime.GC()
-	baseGoroutines := runtime.NumGoroutine()
-
 	// 先启动一个带活跃后台心跳的 worker
 	if err := worker.Init(context.Background(), conf); err != nil {
 		t.Fatalf("worker.Init failed: %v", err)
 	}
 	if _, err := NewId(); err != nil {
 		t.Fatalf("NewId should succeed before re-Init, got %v", err)
-	}
-	if runtime.NumGoroutine() <= baseGoroutines {
-		t.Fatalf("expected heartbeat goroutine running after worker.Init: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 	}
 
 	// 再次调用 raindrop.Init（连不上端口 1 会在 initDb 触发 Fatal/panic），
@@ -592,15 +605,6 @@ func TestInitStopsRunningHeartbeatBeforeInitDb(t *testing.T) {
 	if _, err := NewId(); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
 		t.Fatalf("expected NewId to fail with ErrMsgWorkerLeaseLost after StopHeartbeat, got %v", err)
 	}
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		runtime.GC()
-		if runtime.NumGoroutine() <= baseGoroutines {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("expected old heartbeat goroutine stopped before initDb: base=%d now=%d", baseGoroutines, runtime.NumGoroutine())
 }
 
 

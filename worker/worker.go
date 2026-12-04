@@ -36,6 +36,8 @@ var (
 
 	// lifecycleMu 串行化 Init / Close / StopHeartbeat 生命周期操作
 	lifecycleMu sync.Mutex
+	// closeGen 记录 Close 调用代际，用于中止与 Close 并发的在途 Init 安装
+	closeGen atomic.Uint64
 	// stateMu 读写锁保护发号与配置切换：NewId/NewIdByCode 持读锁，Init/Close/StopHeartbeat 持写锁彻底排空并杜绝孤儿 codeState
 	stateMu sync.RWMutex
 
@@ -108,6 +110,7 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 		l = logger.NewDefault()
 	}
 
+	startCloseGen := closeGen.Load()
 	w, activateStart, err := activateWorker(ctx, conf, l)
 	if w == nil {
 		if err != nil {
@@ -133,13 +136,23 @@ func Init(ctx context.Context, conf config.RainDropConfig) error {
 		}
 	}
 
-	// 串行化生命周期切换：先置旧租约失效并等待旧心跳退出，再获取 stateMu 写锁排空所有在途 NewId/NewIdByCode 后统一更新全局状态
+	// 串行化生命周期切换：若激活期间外部已触发 Close 则放弃安装；先停旧心跳并复验租约未超期，再持写锁排空发号并切换全局状态
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
+
+	if closeGen.Load() != startCloseGen {
+		l.Warn(ctx, "worker Init aborted because Close was called during activation")
+		return consts.ErrMsgWorkerLeaseLost
+	}
 
 	workerLeaseValid.Store(false)
 	setLeaseDeadline(0)
 	stopBackgroundTasks()
+
+	if !skipHB && time.Until(leaseDeadline) <= 0 {
+		l.Error(ctx, consts.ErrMsgWorkerLeaseLost.Error()+". activate worker lease expired while stopping previous heartbeat")
+		return consts.ErrMsgWorkerLeaseLost
+	}
 
 	stateMu.Lock()
 	log = l
@@ -214,6 +227,7 @@ func Close(ctx context.Context) error {
 	lifecycleMu.Lock()
 	defer lifecycleMu.Unlock()
 
+	closeGen.Add(1)
 	workerLeaseValid.Store(false)
 	setLeaseDeadline(0)
 	stopBackgroundTasks()
@@ -546,6 +560,9 @@ func waitNextTimeSeq(ctx context.Context, lastTimeSeq int64, code string, seq in
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		case <-timer.C:
+		}
+		if err := checkWorkerLease(); err != nil {
+			return 0, err
 		}
 		timestamp := currentTimeSeq(ctx)
 		if timestamp != lastTimeSeq {

@@ -19,8 +19,8 @@ import (
 var (
 	log logger.ILogger
 
-	dsnPasswordPattern     = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|[^\s&]+)`)
-	libpqPasswordPattern   = regexp.MustCompile(`(?i)(\bpassword\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
+	dsnPasswordPattern     = regexp.MustCompile(`(?i)(\b(?:ssl)?password\s*=\s*)([^\s&#]+)`)
+	libpqPasswordPattern   = regexp.MustCompile(`(?i)(\b(?:ssl)?password\s*=\s*)('(?:[^'\\]|\\.)*'|(?:\\.|[^\s])+)`)
 	urlSchemePrefixPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://`)
 	libpqKeyPrefixPattern  = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\s*=`)
 	urlQueryKeyPattern     = regexp.MustCompile(`^[a-zA-Z0-9_.-]+=`)

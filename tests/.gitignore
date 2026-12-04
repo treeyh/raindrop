@@ -1,0 +1,2 @@
+# Local test database config containing real credentials (do not commit)
+test_config.local.json
