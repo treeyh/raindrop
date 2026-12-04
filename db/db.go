@@ -78,17 +78,19 @@ func resolveTableName(name string) (string, error) {
 
 // InitMySqlDb 初始化MySql
 func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
-	log = l
+	if l == nil {
+		l = logger.NewDefault()
+	}
 
 	targetTable, err := resolveTableName(dbConfig.TableName)
 	if err != nil {
-		log.Error(ctx, err.Error(), err)
+		l.Error(ctx, err.Error(), err)
 		return err
 	}
 
 	newDb, err := sql.Open(dbConfig.DbType, dbConfig.DbUrl)
 	if err != nil {
-		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
+		l.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
@@ -97,7 +99,7 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 
 	if err = newDb.PingContext(ctx); err != nil {
 		_ = newDb.Close()
-		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
+		l.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
@@ -108,6 +110,7 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 	_ = closePoolsLocked()
 	_mysqlDb = newDb
 	tableName = targetTable
+	log = l
 	Db = newImpl
 	dbPoolMu.Unlock()
 	return nil
@@ -115,24 +118,26 @@ func InitMySqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger
 
 // InitPostgreSqlDb 初始化PostgreSql
 func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l logger.ILogger) error {
-	log = l
+	if l == nil {
+		l = logger.NewDefault()
+	}
 
 	targetTable, err := resolveTableName(dbConfig.TableName)
 	if err != nil {
-		log.Error(ctx, err.Error(), err)
+		l.Error(ctx, err.Error(), err)
 		return err
 	}
 
 	dbUrl := normalizePostgresURL(dbConfig.DbUrl)
 	newPool, err := pgxpool.New(ctx, dbUrl)
 	if err != nil {
-		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
+		l.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
 	if err = newPool.Ping(ctx); err != nil {
 		newPool.Close()
-		log.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
+		l.Error(ctx, consts.ErrMsgDatabaseInitFail.Error(), err)
 		return err
 	}
 
@@ -143,6 +148,7 @@ func InitPostgreSqlDb(ctx context.Context, dbConfig config.RainDropDbConfig, l l
 	_ = closePoolsLocked()
 	_pgDbPool = newPool
 	tableName = targetTable
+	log = l
 	Db = newImpl
 	dbPoolMu.Unlock()
 	return nil

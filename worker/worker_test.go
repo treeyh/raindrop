@@ -990,7 +990,7 @@ func TestHeartbeatEdgeBranches(t *testing.T) {
 		t.Fatal("expected workerLeaseValid=false when transient error finishes past deadline")
 	}
 
-	// 5. 心跳返回成功期间外部已将租约置失活，不得覆写 currentWorker
+	// 5. 心跳返回成功期间外部已将租约置失活：应先同步最新 Version 到 currentWorker（供并发 Close 释放），再返回 ErrMsgWorkerLeaseLost
 	sdb.heartbeatFn = func(_ context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
 		workerLeaseValid.Store(false)
 		next := *w
@@ -1000,8 +1000,12 @@ func TestHeartbeatEdgeBranches(t *testing.T) {
 		return &next, nil
 	}
 	ctx = initTestWorker(t, conf, sdb)
+	beforeVer := currentWorker.Load().Version
 	if err := heartbeat(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
 		t.Fatalf("expected ErrMsgWorkerLeaseLost when lease invalidated mid-heartbeat, got %v", err)
+	}
+	if got := currentWorker.Load(); got == nil || got.Version != beforeVer+1 {
+		t.Fatalf("expected currentWorker synced to latest version=%d for concurrent Close, got %+v", beforeVer+1, got)
 	}
 }
 
@@ -1451,14 +1455,27 @@ func TestInitWithNonStringProjectNameContextValueDoesNotPanic(t *testing.T) {
 
 func TestInitWithShortTimeoutContextKeepsHeartbeatAlive(t *testing.T) {
 	prevDb := db.Db
-	db.Db = &stubDb{worker: &model.RaindropWorker{Id: 15, Version: 1, DelFlag: 2}}
+	prevInterval := heartbeatInterval
+	heartbeatInterval = 10 * time.Millisecond
 	t.Cleanup(func() {
 		_ = Close(context.Background())
+		heartbeatInterval = prevInterval
 		db.Db = prevDb
 	})
 
-	runtime.GC()
-	base := runtime.NumGoroutine()
+	var hbCount atomic.Int32
+	db.Db = &stubDb{
+		worker: &model.RaindropWorker{Id: 15, Version: 1, DelFlag: 2},
+		heartbeatFn: func(_ context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+			hbCount.Add(1)
+			now := time.Now()
+			next := *w
+			next.Version++
+			next.HeartbeatTime = now
+			next.UpdateTime = now
+			return &next, nil
+		},
+	}
 
 	// 模拟常见启动模式：传入带超时的 initCtx，Init 返回后立刻 defer cancel()
 	initCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -1469,11 +1486,15 @@ func TestInitWithShortTimeoutContextKeepsHeartbeatAlive(t *testing.T) {
 	}
 	cancel()
 
-	// 等待一小段时间确认后台心跳协程没有因为 initCtx 取消而提前死亡
-	time.Sleep(30 * time.Millisecond)
-	if got := runtime.NumGoroutine(); got <= base {
-		t.Fatalf("background heartbeat goroutine exited prematurely after initCtx canceled: base=%d, now=%d", base, got)
+	// 通过确定性心跳执行计数验证：initCtx 取消后后台心跳协程仍持续运行并正常续期
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if hbCount.Load() >= 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	t.Fatalf("background heartbeat did not stay alive after initCtx canceled: hbCount=%d", hbCount.Load())
 }
 
 func TestActivateWorkerFiltersByServiceWorkIdRange(t *testing.T) {
@@ -2304,6 +2325,141 @@ func TestCloseWaitsStrictlyPastMaxIssuedTimeSeqWithoutFlip(t *testing.T) {
 	}
 	if got := releaseAt.Load(); got <= base {
 		t.Fatalf("Close released worker at ts=%d, must wait strictly past maxIssuedTimeSeq=%d", got, base)
+	}
+}
+
+func TestWaitNextTimeSeqRejectsWhenLeaseLostAndClockAdvancesSimultaneously(t *testing.T) {
+	prevClock := nowUnixMilli
+	t.Cleanup(func() { nowUnixMilli = prevClock })
+
+	// 毫秒粒度最小序列宽度 seqLength=1 => maxIdSeq=1（每个毫秒仅可发 2 个 ID: seq=0,1）
+	conf := newTestConfig()
+	conf.TimeUnit = consts.TimeUnitMillisecond
+	conf.TimeStampLength = 51
+	conf.WorkIdLength = 10
+	conf.ServiceMinWorkId = 1
+	conf.ServiceMaxWorkId = 1023
+	conf.EndBitsLength = 0
+	conf.EndBitsValue = 0
+
+	base := time.Now().UnixMilli()
+	var fakeNow atomic.Int64
+	fakeNow.Store(base)
+	nowUnixMilli = func() int64 { return fakeNow.Load() }
+
+	sdb := &stubDb{worker: &model.RaindropWorker{Id: 15, Version: 1, DelFlag: 2}}
+	ctx := initTestWorker(t, conf, sdb)
+
+	// 耗尽当前毫秒的 seq=0,1
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId seq=0 failed: %v", err)
+	}
+	if _, err := NewId(ctx); err != nil {
+		t.Fatalf("NewId seq=1 failed: %v", err)
+	}
+
+	// 触发第 3 次 NewId 进入 waitNextTimeSeq；在首次 timer 唤醒前同时置租约失活并推进时钟到下一毫秒
+	go func() {
+		time.Sleep(30 * time.Microsecond)
+		workerLeaseValid.Store(false)
+		fakeNow.Store(base + 1)
+	}()
+	if _, err := NewId(ctx); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewId must return ErrMsgWorkerLeaseLost when lease lost before wakeup even if clock advanced, got %v", err)
+	}
+}
+
+func TestInitAbortsIfCloseCalledDuringActivation(t *testing.T) {
+	prevDb := db.Db
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		db.Db = prevDb
+	})
+
+	inActivate := make(chan struct{})
+	releaseActivate := make(chan struct{})
+	db.Db = &stubDb{
+		worker: &model.RaindropWorker{Id: 14, Version: 1, DelFlag: 2},
+		activateFn: func(_ context.Context, id int64, code string, unit int, ver int64) (*model.RaindropWorker, error) {
+			close(inActivate)
+			<-releaseActivate
+			now := time.Now()
+			return &model.RaindropWorker{
+				Id: id, Code: code, TimeUnit: consts.TimeUnit(unit),
+				HeartbeatTime: now, CreateTime: now, UpdateTime: now, Version: ver + 1, DelFlag: 2,
+			}, nil
+		},
+	}
+
+	conf := newTestConfig()
+	initErrCh := make(chan error, 1)
+	go func() {
+		initErrCh <- Init(context.Background(), conf)
+	}()
+
+	// 等 Init 进入 activateWorker 后，模拟 SIGTERM 触发 Close 并返回
+	<-inActivate
+	if err := Close(context.Background()); err != nil {
+		t.Fatalf("Close during Init activation failed: %v", err)
+	}
+	close(releaseActivate)
+
+	if err := <-initErrCh; !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("Init must abort with ErrMsgWorkerLeaseLost when Close occurred during activation, got %v", err)
+	}
+	if got := GetWorkerId(context.Background()); got != 0 {
+		t.Fatalf("currentWorker must remain 0 after aborted Init, got %d", got)
+	}
+	if _, err := NewId(context.Background()); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("NewId must fail with ErrMsgWorkerLeaseLost after aborted Init, got %v", err)
+	}
+}
+
+func TestInitReverifiesLeaseDeadlineAfterStoppingPreviousHeartbeat(t *testing.T) {
+	prevDb := db.Db
+	prevInterval := heartbeatInterval
+	prevDur := workerLeaseDuration
+	heartbeatInterval = 5 * time.Millisecond
+	workerLeaseDuration = 40 * time.Millisecond
+	t.Cleanup(func() {
+		_ = Close(context.Background())
+		heartbeatInterval = prevInterval
+		workerLeaseDuration = prevDur
+		db.Db = prevDb
+	})
+
+	hbEntered := make(chan struct{}, 1)
+	db.Db = &stubDb{
+		worker: &model.RaindropWorker{Id: 12, Version: 1, DelFlag: 2},
+		heartbeatFn: func(_ context.Context, w *model.RaindropWorker) (*model.RaindropWorker, error) {
+			select {
+			case hbEntered <- struct{}{}:
+			default:
+			}
+			// 慢心跳耗时 70ms，大于 workerLeaseDuration(40ms)
+			time.Sleep(70 * time.Millisecond)
+			now := time.Now()
+			next := *w
+			next.Version++
+			next.HeartbeatTime = now
+			next.UpdateTime = now
+			return &next, nil
+		},
+	}
+
+	conf := newTestConfig()
+	if err := Init(context.Background(), conf); err != nil {
+		t.Fatalf("initial Init failed: %v", err)
+	}
+	select {
+	case <-hbEntered:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("initial heartbeat did not start")
+	}
+
+	// 二次 Init：activateWorker 很快返回，但 stopBackgroundTasks() 等待旧慢心跳 70ms 会超过 40ms 租约截止时间
+	if err := Init(context.Background(), conf); !errors.Is(err, consts.ErrMsgWorkerLeaseLost) {
+		t.Fatalf("Init must reject expired leaseDeadline after waiting for stopBackgroundTasks, got %v", err)
 	}
 }
 

@@ -3,19 +3,31 @@ package tests
 import (
 	"github.com/stretchr/testify/assert"
 	"github.com/treeyh/raindrop"
+	"github.com/treeyh/raindrop/consts"
 	"github.com/treeyh/raindrop/db"
 	"github.com/treeyh/raindrop/logger"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestMySqlDb_GetNowTime(t *testing.T) {
+	dbConf := getTestConfig()
+	if strings.TrimSpace(dbConf.DbUrl) == "" {
+		t.Skip("RAINDROP_TEST_DB_URL not set")
+	}
 	ctx := getTestContext()
 	l := logger.NewDefault()
-	err := db.InitPostgreSqlDb(ctx, getTestConfig(), l)
-	if err != nil {
-		return
+	var err error
+	if strings.ToLower(strings.TrimSpace(dbConf.DbType)) == consts.DbTypeMySql {
+		err = db.InitMySqlDb(ctx, dbConf, l)
+	} else {
+		err = db.InitPostgreSqlDb(ctx, dbConf, l)
 	}
+	if err != nil {
+		t.Fatalf("init db failed: %v", err)
+	}
+	defer db.Close()
 
 	now, err := db.Db.GetNowTime(ctx)
 
