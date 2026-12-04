@@ -1,0 +1,5 @@
+{
+  "dbType": "postgresql",
+  "dbUrl": "postgres://user:password@localhost:5432/raindrop_test?sslmode=disable",
+  "tableName": "soc_raindrop_worker_test"
+}

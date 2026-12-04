@@ -434,7 +434,16 @@ conf.Logger = logger.New(&stdWriter{}, logger.Info, false)
 go test -race -shuffle=on ./...
 ```
 
-**数据库集成测试**（位于独立子模块 [tests/](./tests/)，需通过环境变量提供测试库连接）：
+**数据库集成测试**（位于独立子模块 [tests/](./tests/)，支持本地配置文件 `tests/test_config.local.json` 或环境变量，环境变量优先级高于配置文件）：
+
+```bash
+cd tests
+cp test_config.example.json test_config.local.json
+# 编辑 test_config.local.json 填入测试库连接（该文件已加入 tests/.gitignore，不会提交到 Git）
+go test -v -run 'TestMySqlDb_GetNowTime|TestGetDefaultWorkerId|TestMultipleGetWorkerId|TestSimpleNewIdByCode' .
+```
+
+也可以直接通过环境变量传入（或用 `RAINDROP_TEST_CONFIG` 指定配置文件路径）：
 
 ```bash
 cd tests
